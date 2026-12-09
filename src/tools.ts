@@ -18,15 +18,11 @@
 
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	type RecallMemory,
-	redactPaths,
-	resolveBinary,
-	spawnOk,
-} from "./boot.js";
+import { resolveBinary, spawnOk } from "./bin.js";
+import { type RecallMemory, redactPaths } from "./boot.js";
 import { formatLedgerRows, runLedger } from "./ledger.js";
 import { queryMemories } from "./recall.js";
-import { routineDue } from "./routine.js";
+import { routineState } from "./routine.js";
 
 /** Matches the 10s spawn budget used by boot and the ledger. */
 const TOOL_TIMEOUT = 10_000;
@@ -602,7 +598,7 @@ export const memoryLedgerTool = {
 		since: Type.Optional(
 			Type.String({
 				description:
-					"Inclusive lower bound, YYYY-MM-DD. Defaults to the last routine run; required when no state file exists.",
+					"Inclusive lower bound, YYYY-MM-DD. Defaults to the last routine run; required when no routine run is recorded.",
 			}),
 		),
 		namespaces: Type.Optional(
@@ -622,25 +618,31 @@ export const memoryLedgerTool = {
 		params: { since?: string; namespaces?: string[]; limit?: number },
 		signal: AbortSignal | undefined,
 	): Promise<ToolResult> {
+		const bin = await resolveBinary();
+		if (bin === null) return errorResult(BINARY_MISSING);
 		let since = typeof params.since === "string" ? params.since.trim() : "";
 		if (!since) {
 			// Last completed routine run is the natural default; a missing or
-			// unreadable state file must ask rather than guess a date.
+			// unreadable stamp must ask rather than guess a date.
 			let lastRun: string | null = null;
 			try {
-				lastRun = (await routineDue()).lastRun;
+				lastRun = (await routineState({ bin, signal })).lastRun;
 			} catch {
+				// An aborted read must not read as "no recorded run".
+				if (signal?.aborted) {
+					return errorResult(
+						"ledger aborted before the routine stamp read completed",
+					);
+				}
 				lastRun = null;
 			}
 			if (lastRun === null) {
 				return errorResult(
-					"`since` is required: no last-run date is recorded (YYYY-MM-DD)",
+					"`since` is required: no routine run is recorded (YYYY-MM-DD)",
 				);
 			}
 			since = lastRun;
 		}
-		const bin = await resolveBinary();
-		if (bin === null) return errorResult(BINARY_MISSING);
 		try {
 			const outcome = await runLedger(
 				bin,

@@ -1,20 +1,27 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	BOOT_MARKER,
-	bootSection,
-	resetBinaryCache,
-	resolveBinary,
-} from "../src/boot.js";
-import * as routine from "../src/routine.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetBinaryCache, resolveBinary } from "../src/bin.js";
+import { BOOT_MARKER, bootSection } from "../src/boot.js";
 
 const execFileMock = vi.hoisted(() => vi.fn());
+const routineMock = vi.hoisted(() => ({ routineState: vi.fn() }));
 
 vi.mock("node:child_process", () => ({
 	execFile: (...args: unknown[]) => execFileMock(...args),
 }));
+
+// The due line comes from one CLI read in routine.ts; stub that seam so the
+// cases feed states directly and no test spawns ai-memory for the stamp.
+// Real constants spread through (STAMP_TITLE) so the dropStampRows fixture
+// cannot drift from the production title.
+vi.mock("../src/routine.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/routine.js")>();
+	return {
+		...actual,
+		routineState: (...args: unknown[]) => routineMock.routineState(...args),
+	};
+});
 
 // node:child_process is mocked, so promisify wraps our mock. Easier to
 // stub the promisified call target: promisify(execFile) calls execFile with
@@ -32,26 +39,15 @@ execFileMock.mockImplementation(
 	},
 );
 
-// Routine state is plain fs (no spawns): every case points bootSection at a
-// real tmpdir, so neither the due check nor legacy seeding touches ~/.pi.
 const TODAY = "2026-10-31";
 
-let root: string;
-let statePath: string;
-let legacyPath: string;
-
-beforeEach(async () => {
-	root = await mkdtemp(join(tmpdir(), "pi-memory-boot-"));
-	statePath = join(root, "pi-memory", "last-run.txt");
-	legacyPath = join(root, "self-improve", "last-run.txt");
+beforeEach(() => {
+	routineMock.routineState.mockReset();
+	routineMock.routineState.mockResolvedValue({ due: true, lastRun: null });
 });
 
-afterEach(async () => {
-	await rm(root, { recursive: true, force: true });
-});
-
-/** bootSection wired to the tmpdir state files instead of the real ones. */
-const boot = () => bootSection({ statePath, legacyPath, today: TODAY });
+/** bootSection with a pinned date; the routine state itself is mocked. */
+const boot = () => bootSection({ today: TODAY });
 
 describe("bootSection", () => {
 	beforeEach(() => {
@@ -72,6 +68,29 @@ describe("bootSection", () => {
 			expect.objectContaining({ timeout: 10_000 }),
 			expect.any(Function),
 		);
+	});
+
+	it("drops routine-stamp boot rows but keeps ordinary rows", async () => {
+		execFileMock.queue = [
+			"# ai-memory boot: ok\n- [long/abc1234] self-improvement routine run (ns=pi-memory-config, p=5, 1d ago)\n- [mid/def5678] keep me",
+		];
+		const out = (await boot()) ?? "";
+
+		expect(out).toContain("- [mid/def5678] keep me");
+		expect(out).not.toContain("] self-improvement routine run (");
+		// Only the stamp row was present as a fact; the due line still renders.
+		expect(out).toContain("# self-improvement: routine due");
+	});
+
+	it("renders header and due line when the only boot row is the stamp", async () => {
+		execFileMock.queue = [
+			"# ai-memory boot: ok\n- [long/abc1234] self-improvement routine run (ns=pi-memory-config, p=5, 1d ago)",
+		];
+		const out = (await boot()) ?? "";
+
+		expect(out).toContain("# ai-memory boot: ok");
+		expect(out).toContain("# self-improvement: routine due");
+		expect(out).not.toContain("] self-improvement routine run (");
 	});
 
 	it("returns null on empty output (quiet + empty DB)", async () => {
@@ -97,9 +116,14 @@ describe("routine due line", () => {
 		];
 	});
 
-	it("flags the routine as never run when no state file exists", async () => {
+	it("flags the routine as never run when no stamp row exists", async () => {
 		const out = await boot();
 		const section = out ?? "";
+
+		expect(routineMock.routineState).toHaveBeenCalledWith({
+			bin: "ai-memory",
+			today: TODAY,
+		});
 
 		expect(out).toContain(
 			"# self-improvement: routine due (last run: never) — run the AGENTS.md routine first",
@@ -119,8 +143,10 @@ describe("routine due line", () => {
 	});
 
 	it("shows the stale last-run date when the routine is due", async () => {
-		await mkdir(join(statePath, ".."), { recursive: true });
-		await writeFile(statePath, "2026-10-30\n");
+		routineMock.routineState.mockResolvedValue({
+			due: true,
+			lastRun: "2026-10-30",
+		});
 
 		const out = await boot();
 
@@ -130,39 +156,23 @@ describe("routine due line", () => {
 	});
 
 	it("omits the line when the routine already ran today", async () => {
-		await mkdir(join(statePath, ".."), { recursive: true });
-		await writeFile(statePath, `${TODAY}\n`);
+		routineMock.routineState.mockResolvedValue({ due: false, lastRun: TODAY });
 
 		const out = await boot();
 
-		expect(out).not.toContain("self-improvement");
+		expect(out).not.toContain("# self-improvement: routine due");
 		expect(out).toContain(BOOT_MARKER);
 		expect(out).toContain("# Memory usage");
 	});
 
 	it("drops the line but keeps the section when routine state cannot be read", async () => {
-		const spy = vi
-			.spyOn(routine, "routineDue")
-			.mockRejectedValueOnce(new Error("EACCES: permission denied"));
-		try {
-			const out = await boot();
-
-			expect(out).not.toContain("self-improvement");
-			expect(out).toContain(`${BOOT_MARKER}\n# ai-memory boot: ok`);
-			expect(out).toContain("# Memory usage");
-		} finally {
-			spy.mockRestore();
-		}
-	});
-
-	it("drops the line but keeps the section on a real (non-ENOENT) read error", async () => {
-		// A directory at the state path makes readFile fail with EISDIR: the
-		// error must reach boot.ts's catch, not read as "never run".
-		await mkdir(statePath, { recursive: true });
+		routineMock.routineState.mockRejectedValueOnce(
+			new Error("ai-memory: db locked"),
+		);
 
 		const out = await boot();
 
-		expect(out).not.toContain("self-improvement");
+		expect(out).not.toContain("# self-improvement: routine due");
 		expect(out).toContain(`${BOOT_MARKER}\n# ai-memory boot: ok`);
 		expect(out).toContain("# Memory usage");
 	});

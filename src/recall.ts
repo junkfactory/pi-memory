@@ -9,12 +9,8 @@
  * unparseable output).
  */
 
-import {
-	type RecallMemory,
-	redactPaths,
-	resolveBinary,
-	spawnOk,
-} from "./boot.js";
+import { resolveBinary, spawnOk } from "./bin.js";
+import { type RecallMemory, redactPaths } from "./boot.js";
 
 const QUERY_LIMIT = 300;
 /**

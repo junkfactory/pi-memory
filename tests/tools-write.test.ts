@@ -1,6 +1,6 @@
 import { Value } from "typebox/value";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBinaryCache } from "../src/boot.js";
+import { resetBinaryCache } from "../src/bin.js";
 import {
 	memoryDeleteTool,
 	memoryLedgerTool,
@@ -9,17 +9,22 @@ import {
 } from "../src/tools.js";
 
 const execFileMock = vi.hoisted(() => vi.fn());
-const routineMock = vi.hoisted(() => ({ routineDue: vi.fn() }));
+const routineMock = vi.hoisted(() => ({ routineState: vi.fn() }));
 
 vi.mock("node:child_process", () => ({
 	execFile: (...args: unknown[]) => execFileMock(...args),
 }));
 
-// `memory_ledger` derives its default `since` from the routine state file;
+// `memory_ledger` derives its default `since` from the routine stamp row;
 // keeping that pure here means these tests never read the operator's home.
-vi.mock("../src/routine.js", () => ({
-	routineDue: (...args: unknown[]) => routineMock.routineDue(...args),
-}));
+// Real constants spread through so fixtures cannot drift from production.
+vi.mock("../src/routine.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/routine.js")>();
+	return {
+		...actual,
+		routineState: (...args: unknown[]) => routineMock.routineState(...args),
+	};
+});
 
 // Same promisified-execFile stub as tests/tools-read.test.ts: the queue holds
 // stdout strings or Errors, one per spawn attempt.
@@ -91,7 +96,7 @@ beforeEach(() => {
 	execFileMock.queue = [];
 	execFileMock.mockClear();
 	resetBinaryCache();
-	routineMock.routineDue.mockReset();
+	routineMock.routineState.mockReset();
 });
 
 describe("memory_store", () => {
@@ -559,16 +564,26 @@ describe("memory_delete", () => {
 
 describe("memory_ledger", () => {
 	it("defaults since to the last completed routine run", async () => {
-		routineMock.routineDue.mockResolvedValue({
+		routineMock.routineState.mockResolvedValue({
 			due: false,
 			lastRun: "2026-10-31",
 		});
 		queue(VERSION_PROBE, listEnvelope([memory()]));
 
-		const result = await memoryLedgerTool.execute("call-1", {}, undefined);
+		const controller = new AbortController();
+		const result = await memoryLedgerTool.execute(
+			"call-1",
+			{},
+			controller.signal,
+		);
 
 		expect(result.isError).toBeUndefined();
-		expect(routineMock.routineDue).toHaveBeenCalledTimes(1);
+		expect(routineMock.routineState).toHaveBeenCalledTimes(1);
+		// The stamp read inherits the tool call's abort signal.
+		expect(routineMock.routineState).toHaveBeenCalledWith({
+			bin: "ai-memory",
+			signal: controller.signal,
+		});
 		expect(argvOf("list")).toEqual([
 			"list",
 			"--json",
@@ -597,7 +612,7 @@ describe("memory_ledger", () => {
 		);
 
 		expect(result.isError).toBeUndefined();
-		expect(routineMock.routineDue).not.toHaveBeenCalled();
+		expect(routineMock.routineState).not.toHaveBeenCalled();
 		expect(callsOf("list")).toHaveLength(2);
 		expect(argvOf("list")).toEqual([
 			"list",
@@ -626,22 +641,50 @@ describe("memory_ledger", () => {
 	});
 
 	it("asks for an explicit since when no routine run is recorded", async () => {
-		routineMock.routineDue.mockResolvedValue({ due: true, lastRun: null });
+		routineMock.routineState.mockResolvedValue({ due: true, lastRun: null });
 
 		const result = await memoryLedgerTool.execute("call-1", {}, undefined);
 
 		expect(result.isError).toBe(true);
 		expect(body(result)).toContain("`since` is required");
-		expect(execFileMock).not.toHaveBeenCalled();
+		// The binary probe runs before the stamp read; no ledger listing.
+		expect(callsOf("list")).toHaveLength(0);
 	});
 
 	it("treats a throwing routine state read as no recorded run", async () => {
-		routineMock.routineDue.mockRejectedValue(new Error("EACCES"));
+		queue(VERSION_PROBE);
+		routineMock.routineState.mockRejectedValue(new Error("EACCES"));
 
 		const result = await memoryLedgerTool.execute("call-1", {}, undefined);
 
 		expect(result.isError).toBe(true);
 		expect(body(result)).toContain("`since` is required");
+	});
+
+	it("reports an aborted stamp read instead of asking for a date", async () => {
+		queue(VERSION_PROBE);
+		const controller = new AbortController();
+		controller.abort();
+		routineMock.routineState.mockRejectedValueOnce(new Error("AbortError"));
+
+		const result = await memoryLedgerTool.execute(
+			"call-1",
+			{},
+			controller.signal,
+		);
+
+		expect(result.isError).toBe(true);
+		expect(body(result)).toContain("ledger aborted");
+	});
+
+	it("reports a missing binary before consulting the routine stamp", async () => {
+		queue(new Error("spawn ENOENT"), new Error("spawn ENOENT"));
+
+		const result = await memoryLedgerTool.execute("call-1", {}, undefined);
+
+		expect(result.isError).toBe(true);
+		expect(body(result)).toContain("ai-memory binary not found");
+		expect(routineMock.routineState).not.toHaveBeenCalled();
 	});
 
 	it("returns isError when list fails", async () => {

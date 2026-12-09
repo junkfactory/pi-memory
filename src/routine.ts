@@ -1,35 +1,21 @@
 /**
- * Self-improvement routine state: a date file marking the last completed
- * routine run, plus the one-time read of the legacy path owned by the old
- * AGENTS.md prose.
+ * Self-improvement routine state: the newest stamp row written by a completed
+ * routine run, read back through the ai-memory CLI.
  *
- * fs-only and spawn-free by design. Boot composes the "routine due" line
- * from `routineDue`; the extension never stamps — only a completed routine
- * writes the state, otherwise a session that opens and never runs the
+ * Read-only by design. Boot composes the "routine due" line from
+ * `routineState`; the extension never stamps — only a completed routine
+ * writes the stamp, otherwise a session that opens and never runs the
  * routine would claim it had.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { resolveBinary, spawnOk } from "./bin.js";
 
-/** Current state location, owned by this extension. */
-export const STATE_PATH = join(
-	homedir(),
-	".pi",
-	"agent",
-	"pi-memory",
-	"last-run.txt",
-);
-
-/** Pre-migration location: read as a seed once, never written. */
-export const LEGACY_PATH = join(
-	homedir(),
-	".pi",
-	"agent",
-	"self-improve",
-	"last-run.txt",
-);
+/** Namespace holding the stamp row. */
+export const STAMP_NAMESPACE = "pi-memory-config";
+/** Title identifying the stamp row among other rows in that namespace. */
+export const STAMP_TITLE = "self-improvement routine run";
+/** Tag the stamp row is filed under. */
+export const STAMP_TAGS = "routine-run";
 
 export interface RoutineState {
 	/** True when the routine has not run today (or has never run). */
@@ -38,72 +24,71 @@ export interface RoutineState {
 	lastRun: string | null;
 }
 
+export interface RoutineStateOpts {
+	/** Resolved ai-memory binary (from bin.ts); defaults to a fresh resolveBinary(). */
+	bin?: string;
+	/** Local YYYY-MM-DD override for tests. */
+	today?: string;
+	/** Caller's abort signal, forwarded to the CLI spawn. */
+	signal?: AbortSignal;
+}
+
+/** One stamp row as consumed from `ai-memory list --json`. */
+interface StampRow {
+	title?: unknown;
+	content?: unknown;
+	updated_at?: unknown;
+}
+
 /** Strict calendar-date shape; anything else is treated as never-run. */
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Local calendar date; midnight-spanning sessions fire the routine once. */
-function localToday(): string {
+export function localToday(): string {
 	const now = new Date();
 	const pad = (n: number) => String(n).padStart(2, "0");
 	return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-/** A missing file is a never-run state; any other read failure is real. */
-function isMissing(err: unknown): boolean {
-	return (err as NodeJS.ErrnoException | null)?.code === "ENOENT";
-}
-
 /**
- * Trimmed contents when the file holds a bare date, else null. A missing
- * file reads as null; every other read error (EACCES, EISDIR, EIO) is
- * rethrown so the caller never mistakes a broken read for "never run".
+ * Read the newest routine stamp row via the CLI. Zero rows is a never-run
+ * state; spawn failure, non-zero exit, or unparseable JSON throws so a
+ * broken state cannot fake a due line (callers already handle this).
  */
-async function readDate(path: string): Promise<string | null> {
-	let text: string;
-	try {
-		text = await readFile(path, "utf8");
-	} catch (err) {
-		if (isMissing(err)) return null;
-		throw err;
-	}
-	const trimmed = text.trim();
-	return DATE.test(trimmed) ? trimmed : null;
-}
-
-/**
- * Stamp `date` (YYYY-MM-DD) as the last completed run, creating the parent
- * directory when missing. Only a finished routine should call this.
- */
-export async function markRun(statePath: string, date: string): Promise<void> {
-	await mkdir(dirname(statePath), { recursive: true });
-	await writeFile(statePath, `${date}\n`);
-}
-
-/**
- * Resolve whether the routine is due by `today`. On a missing state file the
- * legacy file is consulted and its valid date seeds the new state path, so a
- * run completed before the move does not fire again. Invalid content reads as
- * never-run; a missing file reads as never-run, but a non-missing read error
- * (EACCES, EISDIR, …) is propagated so a broken state cannot fake a due line.
- */
-export async function routineDue(
-	statePath: string = STATE_PATH,
-	legacyPath: string = LEGACY_PATH,
-	today: string = localToday(),
+export async function routineState(
+	opts: RoutineStateOpts = {},
 ): Promise<RoutineState> {
-	let lastRun = await readDate(statePath);
-
-	if (lastRun === null) {
-		const legacy = await readDate(legacyPath);
-		if (legacy !== null) {
-			lastRun = legacy;
-			try {
-				await markRun(statePath, legacy);
-			} catch {
-				// Seeding is best-effort: the answer still reflects the legacy date.
-			}
-		}
-	}
-
-	return { due: lastRun !== today, lastRun };
+	const bin = opts.bin ?? (await resolveBinary()) ?? "ai-memory";
+	// No --tags filter: the update recipe never re-asserts tags, and a tag
+	// drop would make the state read as never-run forever. The title filter
+	// below is the authority inside the dedicated namespace.
+	const out = await spawnOk(
+		bin,
+		["list", "-n", STAMP_NAMESPACE, "--json", "--limit", "20"],
+		10_000,
+		opts.signal,
+	);
+	const parsed: { memories?: unknown } = JSON.parse(out);
+	const rows = Array.isArray(parsed.memories)
+		? (parsed.memories as StampRow[])
+		: [];
+	const stamps = rows.filter((r) => r.title === STAMP_TITLE);
+	if (stamps.length === 0) return { due: true, lastRun: null };
+	// Malformed updated_at parses to NaN; coerce to 0 so it cannot win the
+	// "newest" race (V8 leaves NaN-comparator ordering unspecified).
+	const stamp = (row: StampRow): number => {
+		const ts = Date.parse(String(row.updated_at ?? ""));
+		return Number.isNaN(ts) ? 0 : ts;
+	};
+	stamps.sort((a, b) => stamp(b) - stamp(a));
+	const newest = stamps[0];
+	const content =
+		typeof newest.content === "string" ? newest.content.trim() : "";
+	const updatedAt =
+		typeof newest.updated_at === "string" ? newest.updated_at : "";
+	const date = DATE.test(content.slice(0, 10))
+		? content.slice(0, 10)
+		: updatedAt.slice(0, 10);
+	const lastRun = DATE.test(date) ? date : null;
+	return { due: lastRun !== (opts.today ?? localToday()), lastRun };
 }

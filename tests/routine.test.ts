@@ -1,153 +1,168 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const binMock = vi.hoisted(() => ({
+	spawnOk: vi.fn(),
+	resolveBinary: vi.fn(),
+}));
+
+// Routine state is one CLI read: stub the spawn seam so cases feed exact
+// `ai-memory list --json` envelopes and nothing touches the operator DB.
+vi.mock("../src/bin.js", () => ({
+	spawnOk: (...args: unknown[]) => binMock.spawnOk(...args),
+	resolveBinary: () => binMock.resolveBinary(),
+}));
+
 import {
-	LEGACY_PATH,
-	markRun,
-	routineDue,
-	STATE_PATH,
+	routineState,
+	STAMP_NAMESPACE,
+	STAMP_TAGS,
+	STAMP_TITLE,
 } from "../src/routine.js";
 
-// Routine state is plain fs (no spawns): every case uses a real tmpdir so
-// the read/seed/write behavior is exercised end to end, never mocked.
-const TODAY = "2026-10-31";
+const TODAY = "2026-12-02";
 
-let root: string;
-let statePath: string;
-let legacyPath: string;
+/** Exact argv the stamp query must issue; a dropped flag cannot hide here. */
+const LIST_ARGS = ["list", "-n", "pi-memory-config", "--json", "--limit", "20"];
 
-beforeEach(async () => {
-	root = await mkdtemp(join(tmpdir(), "pi-memory-routine-"));
-	statePath = join(root, "pi-memory", "last-run.txt");
-	legacyPath = join(root, "self-improve", "last-run.txt");
+/** One `ai-memory list --json` envelope holding the given rows. */
+const envelope = (...rows: unknown[]) => JSON.stringify({ memories: rows });
+
+const stamp = (
+	content: unknown,
+	updatedAt: unknown,
+	title: unknown = STAMP_TITLE,
+) => ({ title, content, updated_at: updatedAt });
+
+const expectStampQuery = (bin = "ai-memory") =>
+	expect(binMock.spawnOk).toHaveBeenCalledWith(
+		bin,
+		LIST_ARGS,
+		10_000,
+		undefined,
+	);
+
+beforeEach(() => {
+	binMock.spawnOk.mockReset();
+	binMock.resolveBinary.mockReset();
+	binMock.resolveBinary.mockResolvedValue("ai-memory");
+	binMock.spawnOk.mockResolvedValue(envelope());
 });
 
-afterEach(async () => {
-	await rm(root, { recursive: true, force: true });
-});
+describe("routineState", () => {
+	it("is due and never-run when no stamp row exists", async () => {
+		// A row under an unrelated title is not a stamp.
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z", "other")),
+		);
 
-async function writeState(path: string, content: string): Promise<void> {
-	await mkdir(join(path, ".."), { recursive: true });
-	await writeFile(path, content);
-}
-
-describe("routineDue", () => {
-	it("is due when the state file is missing", async () => {
-		const state = await routineDue(statePath, legacyPath, TODAY);
+		const state = await routineState({ today: TODAY });
 
 		expect(state).toEqual({ due: true, lastRun: null });
-		await expect(readFile(statePath, "utf8")).rejects.toThrow();
+		expectStampQuery();
 	});
 
-	it("is due when the last run is stale", async () => {
-		await writeState(statePath, "2026-10-30\n");
+	it("reads the date off the stamp content and is due when stale", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("2026-12-01T10:00:00+01:00", "2026-12-01T09:00:00Z")),
+		);
 
-		const state = await routineDue(statePath, legacyPath, TODAY);
+		const state = await routineState({ today: TODAY });
 
-		expect(state).toEqual({ due: true, lastRun: "2026-10-30" });
+		expect(state).toEqual({ due: true, lastRun: "2026-12-01" });
+		expectStampQuery();
 	});
 
-	it("is not due when the state file holds today", async () => {
-		await writeState(statePath, `${TODAY}\n`);
+	it("is not due when the stamp holds today", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("2026-12-02T08:15:00Z", "2026-12-02T08:15:00Z")),
+		);
 
-		const state = await routineDue(statePath, legacyPath, TODAY);
+		const state = await routineState({ today: TODAY });
 
 		expect(state).toEqual({ due: false, lastRun: TODAY });
 	});
 
-	it("treats invalid state content as never-run", async () => {
-		await writeState(statePath, "not a date\n");
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: true, lastRun: null });
-	});
-
-	it("is due from a valid legacy date and seeds the new state path", async () => {
-		await writeState(legacyPath, "2026-10-15\n");
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: true, lastRun: "2026-10-15" });
-		expect(await readFile(statePath, "utf8")).toBe("2026-10-15\n");
-	});
-
-	it("treats a legacy date equal to today as already run", async () => {
-		await writeState(legacyPath, `${TODAY}\n`);
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: false, lastRun: TODAY });
-		expect(await readFile(statePath, "utf8")).toBe(`${TODAY}\n`);
-	});
-
-	it("ignores an invalid legacy date and never seeds", async () => {
-		await writeState(legacyPath, "yesterday\n");
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: true, lastRun: null });
-		await expect(readFile(statePath, "utf8")).rejects.toThrow();
-	});
-
-	it("ignores legacy state when the state file exists", async () => {
-		await writeState(statePath, "2026-10-20\n");
-		await writeState(legacyPath, "2026-10-15\n");
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: true, lastRun: "2026-10-20" });
-		expect(await readFile(statePath, "utf8")).toBe("2026-10-20\n");
-	});
-
-	it("propagates a non-ENOENT state read error instead of reporting never-run", async () => {
-		// A directory at the state path fails readFile with EISDIR on every
-		// platform this package targets (no chmod needed).
-		await mkdir(statePath, { recursive: true });
-
-		await expect(
-			routineDue(statePath, legacyPath, TODAY),
-		).rejects.toMatchObject({ code: "EISDIR" });
-	});
-
-	it("propagates a non-ENOENT legacy read error when the state file is missing", async () => {
-		await mkdir(legacyPath, { recursive: true });
-
-		await expect(
-			routineDue(statePath, legacyPath, TODAY),
-		).rejects.toMatchObject({ code: "EISDIR" });
-	});
-});
-
-describe("markRun", () => {
-	it("creates missing parent directories and writes a trailing newline", async () => {
-		const nested = join(root, "deep", "nested", "last-run.txt");
-
-		await markRun(nested, TODAY);
-
-		expect(await readFile(nested, "utf8")).toBe(`${TODAY}\n`);
-	});
-
-	it("stamps the run so the routine is no longer due", async () => {
-		await mkdir(join(statePath, ".."), { recursive: true });
-		await markRun(statePath, TODAY);
-
-		const state = await routineDue(statePath, legacyPath, TODAY);
-
-		expect(state).toEqual({ due: false, lastRun: TODAY });
-	});
-});
-
-describe("paths", () => {
-	it("points the state file at ~/.pi/agent/pi-memory and the legacy seed elsewhere", () => {
-		expect(
-			STATE_PATH.endsWith(join(".pi", "agent", "pi-memory", "last-run.txt")),
-		).toBe(true);
-		expect(
-			LEGACY_PATH.endsWith(
-				join(".pi", "agent", "self-improve", "last-run.txt"),
+	it("takes the newest updated_at when duplicate stamp rows exist", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(
+				stamp("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z"),
+				stamp("2026-12-01T10:00:00Z", "2026-12-01T12:00:00Z"),
 			),
-		).toBe(true);
+		);
+
+		const state = await routineState({ today: TODAY, bin: "/opt/ai-memory" });
+
+		expect(state).toEqual({ due: true, lastRun: "2026-12-01" });
+		expect(binMock.resolveBinary).not.toHaveBeenCalled();
+		expectStampQuery("/opt/ai-memory");
+	});
+
+	it("does not let a malformed updated_at win the newest race", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(
+				stamp("2026-12-01T10:00:00Z", ""),
+				stamp("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z"),
+			),
+		);
+
+		// The garbage-updated_at row sorts last (coerced to 0): the valid
+		// row is newest, so its content — not the garbage row's newer
+		// content — provides the date.
+		expect(await routineState({ today: TODAY })).toEqual({
+			due: true,
+			lastRun: "2026-11-20",
+		});
+	});
+
+	it("falls back to the updated_at date when the content is malformed", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("ran earlier", "2026-12-01T09:00:00Z")),
+		);
+		expect(await routineState({ today: TODAY })).toEqual({
+			due: true,
+			lastRun: "2026-12-01",
+		});
+
+		// Neither source yields a date: due with no recorded run.
+		binMock.spawnOk.mockResolvedValue(envelope(stamp("ran earlier", "")));
+		expect(await routineState({ today: TODAY })).toEqual({
+			due: true,
+			lastRun: null,
+		});
+	});
+
+	it("rejects on non-JSON stdout", async () => {
+		binMock.spawnOk.mockResolvedValue("ai-memory: not json");
+
+		await expect(routineState({ today: TODAY })).rejects.toThrow(SyntaxError);
+	});
+
+	it("propagates a spawn failure", async () => {
+		binMock.spawnOk.mockRejectedValue(new Error("db locked"));
+
+		await expect(routineState({ today: TODAY })).rejects.toThrow("db locked");
+	});
+
+	it("forwards an abort signal to the CLI spawn", async () => {
+		const controller = new AbortController();
+
+		await routineState({ today: TODAY, signal: controller.signal });
+
+		// Guards the routine→spawnOk hop: a dropped signal would regress the
+		// ledger's abort behavior while every other case still passes.
+		expect(binMock.spawnOk).toHaveBeenCalledWith(
+			"ai-memory",
+			LIST_ARGS,
+			10_000,
+			controller.signal,
+		);
+	});
+});
+
+describe("stamp constants", () => {
+	it("names the stamp row the routine writes and updates in place", () => {
+		expect(STAMP_NAMESPACE).toBe("pi-memory-config");
+		expect(STAMP_TITLE).toBe("self-improvement routine run");
+		expect(STAMP_TAGS).toBe("routine-run");
 	});
 });

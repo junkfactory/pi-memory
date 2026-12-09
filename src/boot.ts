@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
-import { routineDue } from "./routine.js";
-
-const run = promisify(execFile);
+import { FALLBACK_BIN, spawnOk } from "./bin.js";
+import {
+	routineState,
+	STAMP_NAMESPACE,
+	STAMP_TAGS,
+	STAMP_TITLE,
+} from "./routine.js";
 
 export const BOOT_MARKER = "# ai-memory boot";
 
@@ -42,60 +42,10 @@ const OPS = `# Memory usage
 - Recall via \`memory_recall\` tool (not Bash) at session/task start, before non-trivial decisions, past-decision references, or user setup/preference questions. Query = short natural-language summary with key nouns; reword once on a miss. Boot facts are a sample only — recall before concluding nothing is stored.
 - When you make a mistake, get corrected, or discover what doesn't work, STORE the lesson via \`memory_store\` tool before finishing the reply — what to do (or not do) next time, so you never repeat the mistake. Not project trivia. Atomic, deduped (fix stale entries via \`memory_update\` tool, never pile up). Namespace: global / snake_case cwd / task. Dedupe via \`memory_store\` confirm gate; deletions via \`memory_delete\` — preview first, confirm:true only after the user approves.
 - Tier: short = task throwaway, mid = expiring project memory, long = never-repeat lessons — \`memory_store\` requires an explicit tier; pick by lifetime, never by habit; if unsure, ask the user — never guess.
-- MUST NOT read/edit ai-memory config or db directly. Destructive ops (delete/forget/gc): confirm with the user first.`;
-
-const FALLBACK_BIN = join(homedir(), ".cargo", "bin", "ai-memory");
+- MUST NOT read/edit ai-memory config or db directly. Destructive ops (delete/forget/gc): confirm with the user first.
+- Self-improvement routine stamping: when the routine completes, run \`ai-memory list -n ${STAMP_NAMESPACE} --tags ${STAMP_TAGS} --json\` (use \`~/.cargo/bin/ai-memory\` when \`ai-memory\` is not on PATH); if a \`${STAMP_TITLE}\` row exists, \`ai-memory update <id> -c <ISO-8601 timestamp>\` — else \`ai-memory store -t long -n ${STAMP_NAMESPACE} -T '${STAMP_TITLE}' -c <ISO-8601 timestamp> --tags ${STAMP_TAGS} --kind event\`. One row, updated in place — never store a second stamp row.`;
 
 let warnedSpawn = false;
-
-/** Run `bin args` and return stdout. Rejects when the spawn fails or exits non-zero. */
-export async function spawnOk(
-	bin: string,
-	args: string[],
-	timeout: number,
-	signal?: AbortSignal,
-): Promise<string> {
-	const { stdout } = await run(bin, args, { timeout, signal });
-	return stdout;
-}
-
-const NEGATIVE_TTL_MS = 60_000;
-let cachedBinary: string | null | undefined; // undefined = never probed
-let cachedAt = 0;
-
-// Test hook: module cache would otherwise leak between test cases.
-export function resetBinaryCache(): void {
-	cachedBinary = undefined;
-	cachedAt = 0;
-}
-
-/**
- * First usable ai-memory binary: bare `ai-memory` (PATH), then
- * `~/.cargo/bin/ai-memory`. Null when neither spawns. Never throws.
- *
- * A positive result is cached for the process (the resolved path won't
- * change under us); a miss is cached for 60 s only, so a fresh install
- * self-heals without paying two failed ENOENT probes per recall call.
- */
-export async function resolveBinary(): Promise<string | null> {
-	if (cachedBinary) return cachedBinary;
-	if (cachedBinary === null && Date.now() - cachedAt < NEGATIVE_TTL_MS) {
-		return null;
-	}
-	for (const bin of ["ai-memory", FALLBACK_BIN]) {
-		try {
-			await spawnOk(bin, ["--version"], 5_000);
-			cachedBinary = bin;
-			cachedAt = Date.now();
-			return bin;
-		} catch {
-			// try next candidate
-		}
-	}
-	cachedBinary = null;
-	cachedAt = Date.now();
-	return null;
-}
 
 /** A boot row: `- [tier/id7] title (ns, priority, updated)`. */
 const BOOT_ROW = /^- \[/;
@@ -150,28 +100,41 @@ async function mergeGlobalRows(body: string, bin: string): Promise<string> {
 	return [...lines.slice(0, at), ...extra, ...lines.slice(at)].join("\n");
 }
 
-/** Routine-state locations; tests point them at a tmpdir, prod takes the defaults. */
-export interface RoutineStatePaths {
-	statePath?: string;
-	legacyPath?: string;
+/**
+ * Boot row rendering the routine stamp. Hidden from the injected body: the
+ * due line below already carries that state, and `ai-memory boot`'s empty-
+ * namespace fallback can surface the stamp row in unrelated sessions.
+ * String matching, not RegExp: the title constant must not need escaping.
+ */
+function isStampRow(line: string): boolean {
+	return line.startsWith("- [") && line.includes(`] ${STAMP_TITLE} (`);
+}
+
+/** Remove stamp boot rows; plain rows and everything else pass through. */
+function dropStampRows(body: string): string {
+	return body
+		.split("\n")
+		.filter((line) => !isStampRow(line))
+		.join("\n");
+}
+
+/** Routine-state options; tests override `today`, prod takes the defaults. */
+export interface RoutineStateOpts {
 	today?: string;
 }
 
 /**
- * Append the routine-due line to the boot body. A state-file error drops the
- * line only: the section is worth more than the reminder. Composed before
+ * Append the routine-due line to the boot body. A routine-state error drops
+ * the line only: the section is worth more than the reminder. Composed before
  * redaction so the line lives inside the same block as the boot rows.
  */
 async function withRoutineDue(
 	body: string,
-	paths: RoutineStatePaths,
+	opts: RoutineStateOpts,
+	bin: string,
 ): Promise<string> {
 	try {
-		const { due, lastRun } = await routineDue(
-			paths.statePath,
-			paths.legacyPath,
-			paths.today,
-		);
+		const { due, lastRun } = await routineState({ bin, today: opts.today });
 		if (!due) return body;
 		return `${body}\n# self-improvement: routine due (last run: ${lastRun ?? "never"}) — run the AGENTS.md routine first`;
 	} catch {
@@ -185,7 +148,7 @@ async function withRoutineDue(
  * non-zero exit, and no usable cwd or global rows). Never throws.
  */
 export async function bootSection(
-	routinePaths: RoutineStatePaths = {},
+	routineOpts: RoutineStateOpts = {},
 ): Promise<string | null> {
 	let stdout: string;
 	let bin = "ai-memory";
@@ -209,8 +172,8 @@ export async function bootSection(
 	// The global pass runs even when the cwd pass is empty: a cwd namespace
 	// with no rows must not hide the global rows. Null only when both
 	// sources produce nothing usable.
-	const merged = await mergeGlobalRows(stdout.trim(), bin);
+	const merged = dropStampRows(await mergeGlobalRows(stdout.trim(), bin));
 	if (!merged.trim()) return null;
-	const body = await withRoutineDue(merged, routinePaths);
+	const body = await withRoutineDue(merged, routineOpts, bin);
 	return `\n\n${BOOT_MARKER}\n${redactPaths(body)}\n${OPS}`;
 }

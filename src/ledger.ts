@@ -12,7 +12,7 @@
  * `{ ok: false, error }` as an `isError` tool result.
  */
 
-import { spawnOk } from "./boot.js";
+import { spawnOk } from "./bin.js";
 
 /** Matches the tool's 10s spawn budget in the extension. */
 const LEDGER_TIMEOUT = 10_000;

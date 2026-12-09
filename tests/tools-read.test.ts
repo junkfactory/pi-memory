@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBinaryCache } from "../src/boot.js";
+import { resetBinaryCache } from "../src/bin.js";
 import extension from "../src/index.js";
 import { queryMemories, recallForPrompt } from "../src/recall.js";
 import {

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resetBinaryCache } from "../src/boot.js";
+import { resetBinaryCache } from "../src/bin.js";
 import { recallForPrompt } from "../src/recall.js";
 
 const execFileMock = vi.hoisted(() => vi.fn());
