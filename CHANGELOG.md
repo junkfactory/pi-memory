@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.0]
+
+- Requires pi 1.9.1 or newer (peer floor raised from `*`, dev dependency moved to 1.9.1), so pi's `<model>` system-prompt section is always available.
+- `# Memory usage` now reads the active model from that section and keeps the `<session-facts>` line for thinking level, zone, and local + UTC time.
+
 ## [1.2.0]
 
 - Session facts: the ephemeral per-prompt block gains a `<session-facts>` line carrying the active `provider/model`, thinking level, time zone, and local + UTC time.
