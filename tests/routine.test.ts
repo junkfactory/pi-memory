@@ -19,6 +19,10 @@ import {
 	STAMP_TITLE,
 } from "../src/routine.js";
 
+// The reader converts stamp timestamps to local days, so these cases must not
+// drift with the host zone.
+process.env.TZ = "America/Los_Angeles";
+
 const TODAY = "2026-12-02";
 
 /** Exact argv the stamp query must issue; a dropped flag cannot hide here. */
@@ -156,6 +160,40 @@ describe("routineState", () => {
 			10_000,
 			controller.signal,
 		);
+	});
+
+	it("reads a late-evening UTC stamp as the local day it was written", async () => {
+		// 2026-12-09 21:01 PST, already 2026-12-10T05:01Z.
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("2026-12-10T05:01:17Z", "2026-12-10T05:01:17Z")),
+		);
+
+		expect(await routineState({ today: "2026-12-09" })).toEqual({
+			due: false,
+			lastRun: "2026-12-09",
+		});
+	});
+
+	it("keeps a bare local date stamp as written", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp(TODAY, "2026-12-02T08:15:00Z")),
+		);
+
+		expect(await routineState({ today: TODAY })).toEqual({
+			due: false,
+			lastRun: TODAY,
+		});
+	});
+
+	it("converts a nanosecond updated_at fallback to the local day", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(stamp("", "2026-12-10T05:01:17.495807238+00:00")),
+		);
+
+		expect(await routineState({ today: "2026-12-09" })).toEqual({
+			due: false,
+			lastRun: "2026-12-09",
+		});
 	});
 });
 

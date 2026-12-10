@@ -43,11 +43,27 @@ interface StampRow {
 /** Strict calendar-date shape; anything else is treated as never-run. */
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** Calendar day of `d` in the operator's zone. */
+function localDay(d: Date): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /** Local calendar date; midnight-spanning sessions fire the routine once. */
 export function localToday(): string {
-	const now = new Date();
-	const pad = (n: number) => String(n).padStart(2, "0");
-	return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+	return localDay(new Date());
+}
+
+/**
+ * Calendar day a stamp refers to. A bare `YYYY-MM-DD` is already a local day;
+ * any other value is read as an instant and converted, so a run at 21:00
+ * local (already tomorrow in UTC) is not recorded as tomorrow's run.
+ */
+function stampDay(value: string): string | null {
+	const raw = value.trim();
+	if (DATE.test(raw)) return raw;
+	const ts = Date.parse(raw);
+	return Number.isNaN(ts) ? null : localDay(new Date(ts));
 }
 
 /**
@@ -86,9 +102,6 @@ export async function routineState(
 		typeof newest.content === "string" ? newest.content.trim() : "";
 	const updatedAt =
 		typeof newest.updated_at === "string" ? newest.updated_at : "";
-	const date = DATE.test(content.slice(0, 10))
-		? content.slice(0, 10)
-		: updatedAt.slice(0, 10);
-	const lastRun = DATE.test(date) ? date : null;
+	const lastRun = stampDay(content) ?? stampDay(updatedAt);
 	return { due: lastRun !== (opts.today ?? localToday()), lastRun };
 }
