@@ -1,6 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BOOT_MARKER } from "../src/boot.js";
 import extension from "../src/index.js";
+
+// Session facts render in the operator's zone; pin it so expectations never
+// drift with the host.
+process.env.TZ = "America/Los_Angeles";
 
 vi.mock("../src/boot.js", () => ({
 	BOOT_MARKER: "# ai-memory boot",
@@ -73,6 +77,11 @@ describe("index", () => {
 	beforeEach(() => {
 		bootSectionMock.mockReset();
 		recallForPromptMock.mockReset();
+	});
+
+	// The facts tests freeze the clock; never leak a frozen one into the next case.
+	afterEach(() => {
+		vi.useRealTimers();
 	});
 
 	it("never registers the ai-memory MCP server on session_start", async () => {
@@ -175,9 +184,18 @@ describe("index", () => {
 		expect(result).toEqual({
 			messages: [
 				...event.messages,
-				{ role: "user", content: block, timestamp: expect.any(Number) },
+				// One message carries both blocks: recall first, facts last so
+				// the freshest clock sits beside the prompt.
+				{
+					role: "user",
+					content: expect.stringContaining(block),
+					timestamp: expect.any(Number),
+				},
 			],
 		});
+		const messages = (result as { messages: Array<{ content: string }> })
+			.messages;
+		expect(messages.at(-1)?.content).toContain("<session-facts>");
 	});
 
 	it("recalls once per prompt across tool-call iterations", async () => {
@@ -229,7 +247,8 @@ describe("index", () => {
 		const first = await emit("context", contextEvent("hello"));
 		const second = await emit("context", contextEvent("hello"));
 
-		expect(first).toEqual([undefined]);
+		// A miss still injects the first facts line.
+		expect(first[0]).toBeDefined();
 		expect(second).toEqual([undefined]);
 		expect(recallForPromptMock).toHaveBeenCalledTimes(1);
 	});
@@ -298,4 +317,178 @@ describe("index", () => {
 		]);
 		expect(recallForPromptMock).toHaveBeenCalledTimes(1);
 	});
+
+	it("injects session facts on the first prompt", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:43:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+
+		const event = contextEvent("hello");
+		const [result] = await emit("context", event, {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		});
+
+		expect(result).toEqual({
+			messages: [
+				...event.messages,
+				{
+					role: "user",
+					content:
+						"<session-facts>model=opencode-go/qwen3.8-flash think=high tz=America/Los_Angeles local=2026-12-09T21:43-08:00 utc=2026-12-10T05:43Z</session-facts>",
+					timestamp: expect.any(Number),
+				},
+			],
+		});
+	});
+
+	it("keeps one facts line per UTC hour", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:43:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+		const ctx = {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		};
+
+		await emit("context", contextEvent("one"), ctx);
+		vi.setSystemTime(new Date("2026-12-10T05:50:00Z"));
+		const second = await emit("context", contextEvent("two"), ctx);
+
+		expect(second).toEqual([undefined]);
+	});
+
+	it("re-injects facts when the UTC hour turns", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:59:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+		const ctx = {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		};
+
+		await emit("context", contextEvent("one"), ctx);
+		vi.setSystemTime(new Date("2026-12-10T06:00:00Z"));
+		const [result] = await emit("context", contextEvent("two"), ctx);
+
+		const messages = (result as { messages: Array<{ content: string }> })
+			.messages;
+		expect(messages.at(-1)?.content).toContain("utc=2026-12-10T06:00Z");
+	});
+
+	it("re-injects facts after a model switch", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:43:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+
+		await emit("context", contextEvent("one"), {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		});
+		vi.setSystemTime(new Date("2026-12-10T05:50:00Z"));
+		const [result] = await emit("context", contextEvent("two"), {
+			model: { provider: "anthropic", id: "claude-x" },
+			thinkingLevel: "high",
+		});
+
+		const messages = (result as { messages: Array<{ content: string }> })
+			.messages;
+		expect(messages.at(-1)?.content).toContain("model=anthropic/claude-x");
+	});
+
+	it("re-injects facts once the mark is half an hour old", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:05:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+		const ctx = {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		};
+
+		await emit("context", contextEvent("one"), ctx);
+		vi.setSystemTime(new Date("2026-12-10T05:34:00Z"));
+		const fresh = await emit("context", contextEvent("two"), ctx);
+		vi.setSystemTime(new Date("2026-12-10T05:36:00Z"));
+		const stale = await emit("context", contextEvent("three"), ctx);
+
+		expect(fresh).toEqual([undefined]);
+		const messages = (
+			stale as Array<{ messages: Array<{ content: string }> }>
+		)[0].messages;
+		expect(messages.at(-1)?.content).toContain("utc=2026-12-10T05:36Z");
+	});
+
+	it("re-injects facts when the thinking level changes", async () => {
+		vi.useFakeTimers({
+			now: new Date("2026-12-10T05:43:00Z"),
+			toFake: ["Date"],
+		});
+		recallForPromptMock.mockResolvedValue(null);
+		const { pi, emit } = makePi();
+		extension(pi as never);
+
+		await emit("context", contextEvent("one"), {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "high",
+		});
+		vi.setSystemTime(new Date("2026-12-10T05:50:00Z"));
+		const [result] = await emit("context", contextEvent("two"), {
+			model: { provider: "opencode-go", id: "qwen3.8-flash" },
+			thinkingLevel: "low",
+		});
+
+		const messages = (result as { messages: Array<{ content: string }> })
+			.messages;
+		expect(messages.at(-1)?.content).toContain("think=low");
+	});
+
+	// Each event resets the facts mark; without its reset the resumed or
+	// compacted session would stay without the line until the hour turns.
+	for (const [name, event] of [
+		["session_start", { type: "session_start" }],
+		["session_tree", { type: "session_tree", newLeafId: "x" }],
+		["session_compact", { type: "session_compact", trigger: "threshold" }],
+	] as const) {
+		it(`re-injects facts after ${name}`, async () => {
+			vi.useFakeTimers({
+				now: new Date("2026-12-10T05:43:00Z"),
+				toFake: ["Date"],
+			});
+			recallForPromptMock.mockResolvedValue(null);
+			const { pi, emit } = makePi();
+			extension(pi as never);
+			const ctx = {
+				model: { provider: "opencode-go", id: "qwen3.8-flash" },
+				thinkingLevel: "high",
+			};
+
+			await emit("context", contextEvent("hello"), ctx);
+			await emit(name, event);
+			const [result] = await emit("context", contextEvent("hello"), ctx);
+
+			const messages = (result as { messages: Array<{ content: string }> })
+				.messages;
+			expect(messages.at(-1)?.content).toContain("<session-facts>");
+		});
+	}
 });

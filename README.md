@@ -26,6 +26,7 @@ Requires the `ai-memory` CLI on PATH. Missing binary or empty DB → nothing is 
 - A `# Memory usage` section (recall/store discipline; the agent-facing contract for the CLI) follows the boot facts — this package owns that guidance, so project AGENTS.md files don't have to.
 - A failed or empty boot retries on the next turn (transient failures self-heal).
 - Per-prompt recall runs `ai-memory recall -T semantic` (cosine scores); a healthy no-match is final, and keyword tier is used only as the fallback when the semantic call fails. The semantic score floor defaults to 0.5 and can be overridden live with `PI_MEMORY_SEMANTIC_FLOOR` (a number in [0,1], read at each recall call; invalid values fall back to 0.5).
+- A `<session-facts>` line rides in the same ephemeral per-prompt block: the active `provider/model`, thinking level, time zone, and local + UTC time. It is re-injected only when a deciding fact changes — model or thinking level, the UTC hour, or 30 minutes of drift — so a long session never reads a stale clock without paying for the line on every turn. Model identity comes from pi's in-process model context, never from the environment.
 
 ## Self-improvement loop
 
