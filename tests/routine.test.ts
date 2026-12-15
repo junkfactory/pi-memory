@@ -26,16 +26,26 @@ process.env.TZ = "America/Los_Angeles";
 const TODAY = "2026-12-02";
 
 /** Exact argv the stamp query must issue; a dropped flag cannot hide here. */
-const LIST_ARGS = ["list", "-n", "pi-memory-config", "--json", "--limit", "20"];
+const LIST_ARGS = [
+	"list",
+	"-n",
+	"pi-memory-config",
+	"--json",
+	"--limit",
+	"200",
+];
 
 /** One `ai-memory list --json` envelope holding the given rows. */
 const envelope = (...rows: unknown[]) => JSON.stringify({ memories: rows });
 
+/** One `ai-memory list --json` stamp row; rows carry an id and a version. */
 const stamp = (
 	content: unknown,
 	updatedAt: unknown,
 	title: unknown = STAMP_TITLE,
-) => ({ title, content, updated_at: updatedAt });
+	id?: string,
+	version?: number,
+) => ({ id, version, title, content, updated_at: updatedAt });
 
 const expectStampQuery = (bin = "ai-memory") =>
 	expect(binMock.spawnOk).toHaveBeenCalledWith(
@@ -61,7 +71,10 @@ describe("routineState", () => {
 
 		const state = await routineState({ today: TODAY });
 
-		expect(state).toEqual({ due: true, lastRun: null });
+		expect(state).toEqual({ due: true, lastRun: null, hasStampRow: false });
+		expect(state.stamp).toBeUndefined();
+		// The key itself must be absent, not merely undefined-valued.
+		expect("stamp" in state).toBe(false);
 		expectStampQuery();
 	});
 
@@ -72,7 +85,11 @@ describe("routineState", () => {
 
 		const state = await routineState({ today: TODAY });
 
-		expect(state).toEqual({ due: true, lastRun: "2026-12-01" });
+		expect(state).toEqual({
+			due: true,
+			lastRun: "2026-12-01",
+			hasStampRow: true,
+		});
 		expectStampQuery();
 	});
 
@@ -83,7 +100,7 @@ describe("routineState", () => {
 
 		const state = await routineState({ today: TODAY });
 
-		expect(state).toEqual({ due: false, lastRun: TODAY });
+		expect(state).toEqual({ due: false, lastRun: TODAY, hasStampRow: true });
 	});
 
 	it("takes the newest updated_at when duplicate stamp rows exist", async () => {
@@ -96,9 +113,86 @@ describe("routineState", () => {
 
 		const state = await routineState({ today: TODAY, bin: "/opt/ai-memory" });
 
-		expect(state).toEqual({ due: true, lastRun: "2026-12-01" });
+		expect(state).toEqual({
+			due: true,
+			lastRun: "2026-12-01",
+			hasStampRow: true,
+		});
+		expect(state.hasStampRow).toBe(true);
 		expect(binMock.resolveBinary).not.toHaveBeenCalled();
 		expectStampQuery("/opt/ai-memory");
+	});
+
+	it("surfaces the id of the newest stamp row", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(
+				stamp(
+					"2026-11-20T10:00:00Z",
+					"2026-11-20T10:00:00Z",
+					STAMP_TITLE,
+					"mem_old",
+					3,
+				),
+				stamp(
+					"2026-12-01T10:00:00Z",
+					"2026-12-01T12:00:00Z",
+					STAMP_TITLE,
+					"mem_new",
+					4,
+				),
+			),
+		);
+
+		const state = await routineState({ today: TODAY });
+
+		// Only the newest row's id: the older row is not the stamp to update.
+		expect(state.stamp).toEqual({ id: "mem_new" });
+		expectStampQuery();
+	});
+
+	it("yields no stamp id when the newest row has no id", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(
+				stamp("2026-12-01T10:00:00Z", "2026-12-01T12:00:00Z", STAMP_TITLE, ""),
+			),
+		);
+
+		const state = await routineState({ today: TODAY });
+
+		expect(state.stamp).toBeUndefined();
+		// The key itself must be absent, not merely undefined-valued.
+		expect("stamp" in state).toBe(false);
+		expect(state.hasStampRow).toBe(true);
+		expect(state).toEqual({
+			due: true,
+			lastRun: "2026-12-01",
+			hasStampRow: true,
+		});
+	});
+
+	// The newest row decides, even when it is the id-less one: an older
+	// readable row must not be picked as the stamp to update.
+	it("yields no stamp id when the newest of two rows has none", async () => {
+		binMock.spawnOk.mockResolvedValue(
+			envelope(
+				stamp(
+					"2026-11-20T10:00:00Z",
+					"2026-11-20T10:00:00Z",
+					STAMP_TITLE,
+					"mem_old",
+					3,
+				),
+				stamp("2026-12-01T10:00:00Z", "2026-12-01T12:00:00Z", STAMP_TITLE),
+			),
+		);
+
+		const state = await routineState({ today: TODAY });
+
+		expect(state.hasStampRow).toBe(true);
+		expect(state.stamp).toBeUndefined();
+		// The key itself must be absent, not merely undefined-valued.
+		expect("stamp" in state).toBe(false);
+		expectStampQuery();
 	});
 
 	it("does not let a malformed updated_at win the newest race", async () => {
@@ -115,6 +209,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: TODAY })).toEqual({
 			due: true,
 			lastRun: "2026-11-20",
+			hasStampRow: true,
 		});
 	});
 
@@ -125,6 +220,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: TODAY })).toEqual({
 			due: true,
 			lastRun: "2026-12-01",
+			hasStampRow: true,
 		});
 
 		// Neither source yields a date: due with no recorded run.
@@ -132,6 +228,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: TODAY })).toEqual({
 			due: true,
 			lastRun: null,
+			hasStampRow: true,
 		});
 	});
 
@@ -171,6 +268,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: "2026-12-09" })).toEqual({
 			due: false,
 			lastRun: "2026-12-09",
+			hasStampRow: true,
 		});
 	});
 
@@ -182,6 +280,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: TODAY })).toEqual({
 			due: false,
 			lastRun: TODAY,
+			hasStampRow: true,
 		});
 	});
 
@@ -193,6 +292,7 @@ describe("routineState", () => {
 		expect(await routineState({ today: "2026-12-09" })).toEqual({
 			due: false,
 			lastRun: "2026-12-09",
+			hasStampRow: true,
 		});
 	});
 });

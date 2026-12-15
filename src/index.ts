@@ -21,6 +21,7 @@ import {
 	memoryLedgerTool,
 	memoryRecallTool,
 	memorySearchTool,
+	memoryStampTool,
 	memoryStoreTool,
 	memoryUpdateTool,
 } from "./tools.js";
@@ -51,6 +52,7 @@ export default function extension(pi: ExtensionAPI): void {
 	pi.registerTool(memoryGetTool);
 	pi.registerTool(memoryStoreTool);
 	pi.registerTool(memoryUpdateTool);
+	pi.registerTool(memoryStampTool);
 	pi.registerTool(memoryDeleteTool);
 	pi.registerTool(memoryLedgerTool);
 

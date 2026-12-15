@@ -44,7 +44,7 @@ const OPS = `# Memory usage
 - Tier: short = task throwaway, mid = expiring project memory, long = never-repeat lessons — \`memory_store\` requires an explicit tier; pick by lifetime, never by habit; if unsure, ask the user — never guess.
 - MUST NOT read/edit ai-memory config or db directly. Destructive ops (delete/forget/gc): confirm with the user first.
 - Session facts arrive in a \`<session-facts>\` line when they change: thinking level, zone, local and UTC time; the active model is the one named in the \`<model>\` system-prompt section. Read those; never dump the environment or print \`PI_*\` variables to obtain them.
-- Self-improvement routine stamping: when the routine completes, run \`ai-memory list -n ${STAMP_NAMESPACE} --tags ${STAMP_TAGS} --json\` (use \`~/.cargo/bin/ai-memory\` when \`ai-memory\` is not on PATH); if a \`${STAMP_TITLE}\` row exists, \`ai-memory update <id> -c "$(date '+%Y-%m-%dT%H:%M:%S%z')"\` — else \`ai-memory store -t long -n ${STAMP_NAMESPACE} -T '${STAMP_TITLE}' -c "$(date '+%Y-%m-%dT%H:%M:%S%z')" --tags ${STAMP_TAGS} --kind event\`. One row, updated in place — never store a second stamp row.`;
+- Self-improvement routine stamping: when the routine completes, call the \`memory_stamp\` tool — it reads the stamp row by title in namespace \`${STAMP_NAMESPACE}\`, stores the first row on first use, updates it in place, and re-asserts the \`${STAMP_TAGS}\` tag. Never stamp with Bash \`ai-memory\` commands; one row, updated in place — never store a second stamp row.`;
 
 let warnedSpawn = false;
 

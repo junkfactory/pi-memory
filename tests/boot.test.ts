@@ -43,7 +43,11 @@ const TODAY = "2026-10-31";
 
 beforeEach(() => {
 	routineMock.routineState.mockReset();
-	routineMock.routineState.mockResolvedValue({ due: true, lastRun: null });
+	routineMock.routineState.mockResolvedValue({
+		due: true,
+		lastRun: null,
+		hasStampRow: false,
+	});
 });
 
 /** bootSection with a pinned date; the routine state itself is mocked. */
@@ -62,6 +66,8 @@ describe("bootSection", () => {
 		);
 		expect(out).toContain("# Memory usage");
 		expect(out).toContain("Destructive");
+		expect(out).toContain("memory_stamp");
+		expect(out).not.toContain("ai-memory update");
 		expect(execFileMock).toHaveBeenCalledWith(
 			"ai-memory",
 			["boot", "--quiet"],
@@ -146,6 +152,7 @@ describe("routine due line", () => {
 		routineMock.routineState.mockResolvedValue({
 			due: true,
 			lastRun: "2026-10-30",
+			hasStampRow: true,
 		});
 
 		const out = await boot();
@@ -156,7 +163,11 @@ describe("routine due line", () => {
 	});
 
 	it("omits the line when the routine already ran today", async () => {
-		routineMock.routineState.mockResolvedValue({ due: false, lastRun: TODAY });
+		routineMock.routineState.mockResolvedValue({
+			due: false,
+			lastRun: TODAY,
+			hasStampRow: true,
+		});
 
 		const out = await boot();
 

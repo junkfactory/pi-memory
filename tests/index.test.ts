@@ -23,6 +23,7 @@ vi.mock("../src/tools.js", () => ({
 	memoryGetTool: { name: "memory_get" },
 	memoryStoreTool: { name: "memory_store" },
 	memoryUpdateTool: { name: "memory_update" },
+	memoryStampTool: { name: "memory_stamp" },
 	memoryDeleteTool: { name: "memory_delete" },
 	memoryLedgerTool: { name: "memory_ledger" },
 }));

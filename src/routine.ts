@@ -3,9 +3,9 @@
  * routine run, read back through the ai-memory CLI.
  *
  * Read-only by design. Boot composes the "routine due" line from
- * `routineState`; the extension never stamps — only a completed routine
- * writes the stamp, otherwise a session that opens and never runs the
- * routine would claim it had.
+ * `routineState`; the extension never stamps on its own — only a completed
+ * routine, via the `memory_stamp` tool, writes the stamp, otherwise a
+ * session that opens and never runs the routine would claim it had.
  */
 
 import { resolveBinary, spawnOk } from "./bin.js";
@@ -22,6 +22,10 @@ export interface RoutineState {
 	due: boolean;
 	/** Last completed run as YYYY-MM-DD, or null when never/invalid. */
 	lastRun: string | null;
+	/** id of the newest stamp row, present only when one exists. */
+	stamp?: { id: string };
+	/** True when any title-matching stamp row exists, readable or not. */
+	hasStampRow: boolean;
 }
 
 export interface RoutineStateOpts {
@@ -35,6 +39,7 @@ export interface RoutineStateOpts {
 
 /** One stamp row as consumed from `ai-memory list --json`. */
 interface StampRow {
+	id?: unknown;
 	title?: unknown;
 	content?: unknown;
 	updated_at?: unknown;
@@ -75,12 +80,13 @@ export async function routineState(
 	opts: RoutineStateOpts = {},
 ): Promise<RoutineState> {
 	const bin = opts.bin ?? (await resolveBinary()) ?? "ai-memory";
-	// No --tags filter: the update recipe never re-asserts tags, and a tag
-	// drop would make the state read as never-run forever. The title filter
-	// below is the authority inside the dedicated namespace.
+	// No --tags filter: rows updated before the tool re-asserted tags may
+	// have lost theirs, and a tag drop would make the state read as
+	// never-run forever. The title filter below is the authority inside the
+	// dedicated namespace.
 	const out = await spawnOk(
 		bin,
-		["list", "-n", STAMP_NAMESPACE, "--json", "--limit", "20"],
+		["list", "-n", STAMP_NAMESPACE, "--json", "--limit", "200"],
 		10_000,
 		opts.signal,
 	);
@@ -89,7 +95,8 @@ export async function routineState(
 		? (parsed.memories as StampRow[])
 		: [];
 	const stamps = rows.filter((r) => r.title === STAMP_TITLE);
-	if (stamps.length === 0) return { due: true, lastRun: null };
+	if (stamps.length === 0)
+		return { due: true, lastRun: null, hasStampRow: false };
 	// Malformed updated_at parses to NaN; coerce to 0 so it cannot win the
 	// "newest" race (V8 leaves NaN-comparator ordering unspecified).
 	const stamp = (row: StampRow): number => {
@@ -98,10 +105,19 @@ export async function routineState(
 	};
 	stamps.sort((a, b) => stamp(b) - stamp(a));
 	const newest = stamps[0];
+	const newestId =
+		typeof newest.id === "string" && newest.id ? newest.id : null;
 	const content =
 		typeof newest.content === "string" ? newest.content.trim() : "";
 	const updatedAt =
 		typeof newest.updated_at === "string" ? newest.updated_at : "";
 	const lastRun = stampDay(content) ?? stampDay(updatedAt);
-	return { due: lastRun !== (opts.today ?? localToday()), lastRun };
+	return {
+		due: lastRun !== (opts.today ?? localToday()),
+		lastRun,
+		hasStampRow: true,
+		// Conditional spread: the `stamp` key itself must be absent for an
+		// id-less row, not merely set to undefined (`'stamp' in state`).
+		...(newestId ? { stamp: { id: newestId } } : {}),
+	};
 }

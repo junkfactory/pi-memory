@@ -567,6 +567,7 @@ describe("memory_ledger", () => {
 		routineMock.routineState.mockResolvedValue({
 			due: false,
 			lastRun: "2026-10-31",
+			hasStampRow: true,
 		});
 		queue(VERSION_PROBE, listEnvelope([memory()]));
 
@@ -641,7 +642,11 @@ describe("memory_ledger", () => {
 	});
 
 	it("asks for an explicit since when no routine run is recorded", async () => {
-		routineMock.routineState.mockResolvedValue({ due: true, lastRun: null });
+		routineMock.routineState.mockResolvedValue({
+			due: true,
+			lastRun: null,
+			hasStampRow: false,
+		});
 
 		const result = await memoryLedgerTool.execute("call-1", {}, undefined);
 

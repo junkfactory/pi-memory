@@ -6,6 +6,7 @@ import {
 	memoryGetTool,
 	memoryRecallTool,
 	memorySearchTool,
+	memoryStampTool,
 } from "../src/tools.js";
 
 const execFileMock = vi.hoisted(() => vi.fn());
@@ -102,12 +103,14 @@ describe("read tool registration", () => {
 			"memory_get",
 			"memory_store",
 			"memory_update",
+			"memory_stamp",
 			"memory_delete",
 			"memory_ledger",
 		]);
 		expect(tools.get("memory_recall")).toBe(memoryRecallTool);
 		expect(tools.get("memory_search")).toBe(memorySearchTool);
 		expect(tools.get("memory_get")).toBe(memoryGetTool);
+		expect(tools.get("memory_stamp")).toBe(memoryStampTool);
 	});
 });
 

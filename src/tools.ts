@@ -22,7 +22,13 @@ import { resolveBinary, spawnOk } from "./bin.js";
 import { type RecallMemory, redactPaths } from "./boot.js";
 import { formatLedgerRows, runLedger } from "./ledger.js";
 import { queryMemories } from "./recall.js";
-import { routineState } from "./routine.js";
+import {
+	type RoutineState,
+	routineState,
+	STAMP_NAMESPACE,
+	STAMP_TAGS,
+	STAMP_TITLE,
+} from "./routine.js";
 
 /** Matches the 10s spawn budget used by boot and the ledger. */
 const TOOL_TIMEOUT = 10_000;
@@ -523,6 +529,170 @@ export const memoryUpdateTool = {
 		} catch (err) {
 			return errorResult(`update ${id} failed: ${errorMessage(err)}`);
 		}
+	},
+};
+
+/**
+ * Local timestamp with UTC offset — the format the stamp row's content
+ * carries (`date '+%Y-%m-%dT%H:%M:%S%z'` equivalent).
+ */
+function stampText(now: Date = new Date()): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	// getTimezoneOffset() counts minutes behind UTC; the stamp carries the
+	// signed offset the other way round.
+	const offsetMinutes = -now.getTimezoneOffset();
+	const offset = `${offsetMinutes >= 0 ? "+" : "-"}${pad(Math.trunc(Math.abs(offsetMinutes) / 60))}${pad(Math.abs(offsetMinutes) % 60)}`;
+	return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}${offset}`;
+}
+
+export const memoryStampTool = {
+	name: "memory_stamp",
+	label: "Stamp routine",
+	description:
+		"Stamp the self-improvement routine as complete. Call only after the routine finished. Reads the stamp row by title in namespace `pi-memory-config` and updates it in place — version-gated, tags re-asserted — so exactly one stamp row is kept, never a second. Never stamp with raw `ai-memory` shell commands.",
+	parameters: Type.Object({}),
+	async execute(
+		_toolCallId: string,
+		_params: Record<string, unknown>,
+		signal: AbortSignal | undefined,
+	): Promise<ToolResult> {
+		const bin = await resolveBinary();
+		if (bin === null) return errorResult(BINARY_MISSING);
+
+		let state: RoutineState;
+		try {
+			state = await routineState({ signal });
+		} catch (err) {
+			return errorResult(`stamp state read failed: ${errorMessage(err)}`);
+		}
+
+		// A row exists but its id is unusable: storing would duplicate it.
+		// Fail loudly — the stamp did not happen; cleanup is user-gated.
+		if (state.hasStampRow && !state.stamp) {
+			return errorResult(
+				"stamp row exists but is unreadable (no id) — not storing a second row; fix or delete it manually (memory_delete is user-gated)",
+			);
+		}
+
+		const stamp = stampText();
+		const existing = state.stamp?.id;
+
+		// No stamp row yet: store the first one.
+		if (!existing) {
+			let storeOut: string;
+			try {
+				storeOut = await spawnOk(
+					bin,
+					[
+						"store",
+						"--json",
+						"-T",
+						STAMP_TITLE,
+						"-c",
+						stamp,
+						"-t",
+						"long",
+						"-n",
+						STAMP_NAMESPACE,
+						"--tags",
+						STAMP_TAGS,
+						"-p",
+						"5",
+						"--kind",
+						"event",
+					],
+					TOOL_TIMEOUT,
+					signal,
+				);
+			} catch (err) {
+				return errorResult(`stamp store failed: ${errorMessage(err)}`);
+			}
+			// Parse outside the spawn try: a store that wrote the row but returned
+			// unparseable JSON is not a failed store — report the write, not an error.
+			let stored: RawMemory | null;
+			try {
+				stored = unwrapMemory(storeOut);
+			} catch {
+				return textResult(
+					redactPaths(
+						`stored ${STAMP_TITLE} — row written; response not parseable`,
+					),
+				);
+			}
+			const id = idOf(stored);
+			if (!id) {
+				// The row was written; the next stamp reads it back and updates
+				// it in place, so an id-less response is not a failure either.
+				return textResult(
+					redactPaths(`stored ${STAMP_TITLE} — row written; id not returned`),
+				);
+			}
+			const version = versionOf(stored);
+			return textResult(
+				redactPaths(
+					`stored [${str(stored?.tier, "long")}/${id.slice(0, 7)}] ${str(stored?.title, STAMP_TITLE)} (ns=${str(stored?.namespace, STAMP_NAMESPACE)}, p=5${version === null ? "" : `, version=${version}`})`,
+				),
+			);
+		}
+
+		// Stamp row exists: update it in place behind the version gate, so a
+		// concurrent stamp fails loudly instead of clobbering the other row.
+		let current: RawMemory;
+		try {
+			current = await fetchMemory(bin, existing, signal);
+		} catch (err) {
+			return errorResult(
+				`stamp ${existing} aborted, get failed: ${errorMessage(err)}`,
+			);
+		}
+		const version = versionOf(current);
+		if (version === null) {
+			return errorResult(
+				`stamp ${existing} aborted: get returned no integer \`version\` to gate on`,
+			);
+		}
+
+		let updateOut: string;
+		try {
+			updateOut = await spawnOk(
+				bin,
+				[
+					"update",
+					"--json",
+					"-c",
+					stamp,
+					"--tags",
+					STAMP_TAGS,
+					"--expected-version",
+					String(version),
+					existing,
+				],
+				TOOL_TIMEOUT,
+				signal,
+			);
+		} catch (err) {
+			return errorResult(
+				`stamp ${existing} update failed: ${errorMessage(err)}`,
+			);
+		}
+		// Parse outside the spawn try: an update that wrote the row but returned
+		// unparseable JSON is not a failed update (the version bump still happened).
+		let updated: RawMemory | null;
+		try {
+			updated = unwrapMemory(updateOut);
+		} catch {
+			return textResult(
+				redactPaths(
+					`updated ${STAMP_TITLE} — row written; response not parseable`,
+				),
+			);
+		}
+		const newVersion = versionOf(updated);
+		return textResult(
+			redactPaths(
+				`updated [${str(updated?.tier, str(current.tier, "long"))}/${existing.slice(0, 7)}] ${str(updated?.title, STAMP_TITLE)} — version ${version} -> ${newVersion === null ? "unknown" : newVersion}`,
+			),
+		);
 	},
 };
 
