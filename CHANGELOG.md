@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.4.1]
+
+- Bump pi dev dependency to 1.11.0.
+
 ## [1.3.0]
 
 - Requires pi 1.9.1 or newer (peer floor raised from `*`, dev dependency moved to 1.9.1), so pi's `<model>` system-prompt section is always available.
