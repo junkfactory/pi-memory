@@ -9,18 +9,21 @@ const INSTANT = new Date("2026-12-10T05:43:17Z");
 const MODEL = { provider: "opencode-go", id: "qwen3.8-flash" };
 
 describe("buildFacts", () => {
-	it("renders model, thinking level, zone, local and UTC time", () => {
+	it("renders thinking level, zone, local and UTC time without model text", () => {
 		// 05:43Z is 21:43 the previous day in Los Angeles.
 		expect(buildFacts(INSTANT, MODEL, "high").text).toBe(
-			"<session-facts>model=opencode-go/qwen3.8-flash think=high tz=America/Los_Angeles local=2026-12-09T21:43-08:00 utc=2026-12-10T05:43Z</session-facts>",
+			"<session-facts>think=high tz=America/Los_Angeles local=2026-12-09T21:43-08:00 utc=2026-12-10T05:43Z</session-facts>",
 		);
 	});
 
-	it("drops the thinking level and names an unknown model", () => {
+	it("omits thinking level and model text when unset", () => {
 		const facts = buildFacts(INSTANT);
 
-		expect(facts.text).toContain("model=unknown");
 		expect(facts.text).not.toContain("think=");
+		expect(facts.text).not.toContain("model=");
+		expect(facts.text).toContain("tz=");
+		// The model still decides re-injection even when the text drops it.
+		expect(facts.signature).toContain("unknown");
 	});
 
 	it("renders a half-hour offset zone", () => {

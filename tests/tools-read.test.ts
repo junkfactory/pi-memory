@@ -121,7 +121,7 @@ describe("memory_recall", () => {
 		resetBinaryCache();
 	});
 
-	it("returns formatted rows, a count, and the documented argv", async () => {
+	it("returns bodies with compact headers and documented argv", async () => {
 		queue("ai-memory 0.10.0", envelope([memory()]));
 
 		const result = await memoryRecallTool.execute(
@@ -131,10 +131,10 @@ describe("memory_recall", () => {
 		);
 
 		expect(result.isError).toBeUndefined();
-		expect(body(result)).toContain(
-			"[long/abc123] Memory title (ns=vcs/jj, score=0.87)",
-		);
-		expect(body(result)).toContain("1 memory(ies) recalled");
+		expect(body(result)).toContain("[long/abc123] Memory title (vcs/jj)");
+		expect(body(result)).toContain("Memory body");
+		expect(body(result)).not.toContain("score=");
+		expect(body(result)).not.toContain("memory(ies)");
 		expect(argvOf("recall")).toEqual([
 			"recall",
 			"-T",
@@ -142,13 +142,39 @@ describe("memory_recall", () => {
 			"--limit",
 			"5",
 			"--budget-tokens",
-			"300",
+			"1200",
 			"--json",
 			"--",
 			"what did we decide?",
 		]);
 		// recall keeps its own 5s budget (not the tool-wide 10s constant).
 		expect(optsOf("recall")).toMatchObject({ timeout: 5_000 });
+	});
+
+	it("defaults limit to 3 when omitted", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([
+				memory({ id: "id1xxxx-1111-2222-3333-444444444444", score: 0.9 }),
+				memory({ id: "id2xxxx-1111-2222-3333-444444444444", score: 0.8 }),
+				memory({ id: "id3xxxx-1111-2222-3333-444444444444", score: 0.8 }),
+				memory({ id: "id4xxxx-1111-2222-3333-444444444444", score: 0.8 }),
+				memory({ id: "id5xxxx-1111-2222-3333-444444444444", score: 0.8 }),
+			]),
+		);
+
+		const result = await memoryRecallTool.execute(
+			"call-1",
+			{ query: "q" },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		expect(body(result)).toContain("[long/id1xxxx]");
+		expect(body(result)).toContain("[long/id2xxxx]");
+		expect(body(result)).toContain("[long/id3xxxx]");
+		expect(body(result)).not.toContain("[long/id4xxxx]");
+		expect(body(result)).not.toContain("[long/id5xxxx]");
 	});
 
 	it("caps returned rows at `limit`", async () => {
@@ -170,7 +196,28 @@ describe("memory_recall", () => {
 		expect(body(result)).toContain("[long/first]");
 		expect(body(result)).toContain("[long/second]");
 		expect(body(result)).not.toContain("[long/third]");
-		expect(body(result)).toContain("2 memory(ies) recalled");
+	});
+
+	it("applies the total content budget after `limit`", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([
+				memory({ id: "firstA", content: "a".repeat(800) }),
+				memory({ id: "secondB", content: "b".repeat(800) }),
+				memory({ id: "thirdC", content: "c".repeat(100) }),
+			]),
+		);
+
+		const result = await memoryRecallTool.execute(
+			"call-1",
+			{ query: "q", limit: 5 },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		expect(body(result)).toContain("[long/firstA]");
+		expect(body(result)).toContain("[long/thirdC]");
+		expect(body(result)).not.toContain("[long/secondB]");
 	});
 
 	it("falls back to keyword when semantic fails", async () => {
@@ -356,8 +403,17 @@ describe("memory_get", () => {
 		resetBinaryCache();
 	});
 
-	it("returns the full memory JSON as text", async () => {
-		const raw = JSON.stringify({ ...memory(), version: 3 });
+	it("returns compact JSON fields including version and tags", async () => {
+		const raw = JSON.stringify({
+			memory: {
+				...memory(),
+				version: 3,
+				tags: ["a"],
+				cid: "deadbeef",
+				metadata: { version_vector: { entries: {} } },
+			},
+			links: [{ type: "link" }],
+		});
 		queue("ai-memory 0.10.0", raw);
 
 		const result = await memoryGetTool.execute(
@@ -367,9 +423,82 @@ describe("memory_get", () => {
 		);
 
 		expect(result.isError).toBeUndefined();
-		expect(body(result)).toBe(raw);
+		expect(JSON.parse(body(result))).toEqual({
+			id: "abc123",
+			title: "Memory title",
+			content: "Memory body",
+			namespace: "vcs/jj",
+			tier: "long",
+			priority: 7,
+			version: 3,
+			tags: ["a"],
+		});
+		expect(body(result).length).toBeLessThan(raw.length);
+		expect(body(result)).not.toContain("version_vector");
+		expect(body(result)).not.toContain("cid");
 		expect(argvOf("get")).toEqual(["get", "--json", "abc123"]);
 		expect(optsOf("get")).toMatchObject({ timeout: 10_000 });
+	});
+
+	it("accepts 7-char prefixes and omits absent optional fields", async () => {
+		queue("ai-memory 0.10.0", JSON.stringify(memory({ id: "abc1234" })));
+
+		const result = await memoryGetTool.execute(
+			"call-1",
+			{ id: "abc1234" },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		expect(argvOf("get")).toEqual(["get", "--json", "abc1234"]);
+		const parsed = JSON.parse(body(result)) as Record<string, unknown>;
+		expect(parsed.id).toBe("abc1234");
+		expect("version" in parsed).toBe(false);
+		expect("tags" in parsed).toBe(false);
+	});
+
+	it("omits tier and priority when the CLI does not return them", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			JSON.stringify(
+				memory({ id: "abc1234", tier: undefined, priority: undefined }),
+			),
+		);
+
+		const result = await memoryGetTool.execute(
+			"call-1",
+			{ id: "abc1234" },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		const parsed = JSON.parse(body(result)) as Record<string, unknown>;
+		expect("tier" in parsed).toBe(false);
+		expect("priority" in parsed).toBe(false);
+	});
+
+	it("marks redacted db path lines in the content body", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			JSON.stringify({
+				memory: memory({
+					content: "line one\ndb: /Users/me/secret.db\nline two",
+				}),
+				links: [],
+			}),
+		);
+
+		const result = await memoryGetTool.execute(
+			"call-1",
+			{ id: "abc123" },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		const parsed = JSON.parse(body(result)) as { content: string };
+		expect(parsed.content).not.toContain("secret.db");
+		expect(parsed.content).toContain("[redacted db path line]");
+		expect(parsed.content.split("\n")).toHaveLength(3);
 	});
 
 	it("rejects an empty id without spawning", async () => {
@@ -480,6 +609,6 @@ describe("queryMemories", () => {
 			new Error("keyword exploded"),
 		);
 
-		await expect(recallForPrompt("q")).resolves.toBeNull();
+		await expect(recallForPrompt("meaningful query")).resolves.toBeNull();
 	});
 });

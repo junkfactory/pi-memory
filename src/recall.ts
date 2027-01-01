@@ -10,9 +10,52 @@
  */
 
 import { resolveBinary, spawnOk } from "./bin.js";
-import { type RecallMemory, redactPaths } from "./boot.js";
+import { type RecallMemory, redactContentPaths } from "./boot.js";
 
 const QUERY_LIMIT = 300;
+/** Trimmed prompts shorter than this never reach the CLI (no recall intent). */
+const MIN_QUERY_CHARS = 12;
+/** Exact acknowledgements/control phrases that carry no recall intent. */
+const ACK_EXACT = new Set([
+	"ok",
+	"okay",
+	"yes",
+	"yep",
+	"yeah",
+	"no",
+	"nope",
+	"go",
+	"continue",
+	"proceed",
+	"do it",
+	"go ahead",
+	"keep going",
+	"lgtm",
+	"thanks",
+	"thank you",
+	"thx",
+	"ty",
+	"sure",
+	"sounds good",
+	"approved",
+	"approve",
+	"yes continue",
+	"yes, continue",
+	"yes go ahead",
+	"ok go",
+	"ok go ahead",
+]);
+/** Per-item cap on a recalled lesson body. */
+const RECALL_ITEM_CHAR_CAP = 800;
+/**
+ * Total lesson-body content budget (headers and wrappers excluded).
+ */
+const RECALL_CONTENT_BUDGET = 1200;
+/**
+ * CLI pre-filter budget: larger than client budget so sub-floor rows do not
+ * starve survivors before `semanticFloor()` runs.
+ */
+const CLI_RECALL_BUDGET_TOKENS = "1200";
 /**
  * Cosine-similarity floor for the semantic tier. Initial guess 0.5;
  * recalibrate on a populated DB. Overridable via `PI_MEMORY_SEMANTIC_FLOOR`,
@@ -39,13 +82,20 @@ function warnOnce(err: unknown): void {
 	);
 }
 
-function format(memories: RecallMemory[]): string {
-	const entries = memories.map(
-		(m) =>
-			`[${m.tier}/${m.id}] ${m.title} (ns=${m.namespace}, score=${m.score})\n${m.content}`,
-	);
-	const body = `<ai-memory recall>\n${entries.join("\n\n")}\n${memories.length} memory(ies) recalled\n</ai-memory recall>`;
-	return redactPaths(body);
+/** Render compact entries without outer tags; shared by auto recall and memory_recall. */
+export function formatRecallEntries(memories: RecallMemory[]): string {
+	return memories
+		.map((m) => {
+			// The CLI owns the schema: a malformed row must never throw here.
+			const body = typeof m.content === "string" ? m.content : "";
+			const content =
+				body.length > RECALL_ITEM_CHAR_CAP
+					? `${body.slice(0, RECALL_ITEM_CHAR_CAP)}…`
+					: body;
+			const id = typeof m.id === "string" ? m.id.slice(0, 7) : "";
+			return `[${m.tier}/${id}] ${m.title} (${m.namespace})\n${content}`;
+		})
+		.join("\n\n");
 }
 
 /**
@@ -70,7 +120,7 @@ async function queryTier(
 			"--limit",
 			"5",
 			"--budget-tokens",
-			"300",
+			CLI_RECALL_BUDGET_TOKENS,
 			"--json",
 			// Guards the positional query: a prompt starting with `-` must
 			// be parsed as text, never as a CLI flag.
@@ -124,6 +174,32 @@ export async function queryMemories(
 	}
 }
 
+/** Skip ack/control prompts and near-empty prompts before spawning the CLI. */
+function isTrivialQuery(query: string): boolean {
+	if (query.length < MIN_QUERY_CHARS) return true;
+	const normalized = query.toLowerCase().replace(/[.!]+$/, "");
+	return ACK_EXACT.has(normalized);
+}
+
+/**
+ * Fit post-floor content budget; order from queryMemories is preserved.
+ * Shared by auto recall and the `memory_recall` tool.
+ */
+export function selectRecallContentBudget(
+	memories: RecallMemory[],
+): RecallMemory[] {
+	const chosen: RecallMemory[] = [];
+	let chars = 0;
+	for (const m of memories) {
+		const body = typeof m.content === "string" ? m.content : "";
+		const cost = Math.min(body.length, RECALL_ITEM_CHAR_CAP);
+		if (chosen.length > 0 && chars + cost > RECALL_CONTENT_BUDGET) continue;
+		chosen.push(m);
+		chars += cost;
+	}
+	return chosen;
+}
+
 /**
  * Recall memories for `prompt` and return a formatted `<ai-memory recall>`
  * block, or null when nothing clears the score floor, the DB has no match,
@@ -134,7 +210,7 @@ export async function recallForPrompt(
 	signal?: AbortSignal,
 ): Promise<string | null> {
 	const query = prompt.trim().slice(0, QUERY_LIMIT);
-	if (!query) return null;
+	if (!query || isTrivialQuery(query)) return null;
 
 	const bin = await resolveBinary();
 	if (bin === null) {
@@ -142,13 +218,16 @@ export async function recallForPrompt(
 		return null;
 	}
 
-	// Per-turn recall is best-effort: a total query failure (both tiers)
-	// drops the block only, never the turn.
-	let memories: RecallMemory[];
+	// Per-turn recall is best-effort: a total query failure (both tiers) or a
+	// malformed row drops the block only, never the turn.
 	try {
-		memories = await queryMemories(bin, query, signal);
+		const memories = await queryMemories(bin, query, signal);
+		const chosen = selectRecallContentBudget(memories);
+		if (chosen.length === 0) return null;
+		return redactContentPaths(
+			`<ai-memory recall>\n${formatRecallEntries(chosen)}\n</ai-memory recall>`,
+		);
 	} catch {
 		return null;
 	}
-	return memories.length > 0 ? format(memories) : null;
 }

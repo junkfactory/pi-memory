@@ -1,9 +1,12 @@
 /**
- * Session facts: the active model, thinking level, zone, and local + UTC
- * time. Pi keeps no clock in the system prompt (a changing prefix breaks
- * provider caching) and a mid-session model switch never touches it, so the
- * facts ride in the ephemeral per-prompt block instead, re-injected only
- * when a fact that decides something changes.
+ * Session facts: thinking level, zone, and local + UTC time. Pi keeps no
+ * clock in the system prompt (a changing prefix breaks provider caching) and
+ * a mid-session model switch never touches it, so the facts ride in the
+ * ephemeral per-prompt block instead, re-injected only when a fact that
+ * decides something changes. The model name stays in the signature only:
+ * pi's `<model>` system-prompt section already names the model, so repeating
+ * it in the text costs tokens without adding information — but a model switch
+ * must still force a re-injection.
  */
 
 /** Inject again once the mark is this old, so no decision reads a clock older than half an hour. */
@@ -51,7 +54,7 @@ export function buildFacts(
 	// The UTC hour, not the full stamp: peak-window and day rules turn on it,
 	// so a second turn inside the same hour must not pay for the line again.
 	const signature = [name, think, utc.slice(0, 13)].join("|");
-	const fields = [`model=${name}`];
+	const fields: string[] = [];
 	if (think !== "") fields.push(`think=${think}`);
 	fields.push(
 		`tz=${Intl.DateTimeFormat().resolvedOptions().timeZone}`,

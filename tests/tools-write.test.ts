@@ -394,6 +394,25 @@ describe("memory_update", () => {
 		expect(body(result)).toContain("version 3 -> 4");
 	});
 
+	it("resolves a 7-char prefix id to full fetched id for CLI update", async () => {
+		const fullId = "abcdef12-0000-4000-8000-000000000000";
+		queue(
+			VERSION_PROBE,
+			getEnvelope(memory({ id: fullId, version: 3 })),
+			JSON.stringify(memory({ id: fullId, version: 4 })),
+		);
+
+		const result = await memoryUpdateTool.execute(
+			"call-1",
+			{ id: fullId.slice(0, 7), content: "Updated body" },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		const argv = argvOf("update") ?? [];
+		expect(argv[argv.length - 1]).toBe(fullId);
+	});
+
 	it("returns isError when the pre-flight get fails (unknown id)", async () => {
 		queue(VERSION_PROBE, new Error(`not found: ${ID}`));
 
@@ -505,6 +524,66 @@ describe("memory_delete", () => {
 		expect(argvOf("delete")).toEqual(["delete", "--json", ID]);
 		expect(callsOf("delete")).toHaveLength(1);
 		expect(callsOf("get")).toHaveLength(0);
+	});
+
+	it("reports archive recovery command when CLI returns archived: true", async () => {
+		queue(
+			VERSION_PROBE,
+			JSON.stringify({ deleted: true, id: ID, archived: true }),
+		);
+
+		const result = await memoryDeleteTool.execute(
+			"call-1",
+			{ id: ID, confirm: true },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		expect(body(result)).toBe(
+			`deleted ${ID} (archived — restore with ai-memory archive restore ${ID})`,
+		);
+		expect(callsOf("get")).toHaveLength(0);
+	});
+
+	it("accepts a 7-char prefix on confirmed delete without a get spawn", async () => {
+		queue(
+			VERSION_PROBE,
+			JSON.stringify({ deleted: true, id: ID, archived: true }),
+		);
+
+		const result = await memoryDeleteTool.execute(
+			"call-1",
+			{ id: ID.slice(0, 7), confirm: true },
+			undefined,
+		);
+
+		expect(result.isError).toBeUndefined();
+		expect(argvOf("delete")).toEqual(["delete", "--json", ID.slice(0, 7)]);
+		expect(callsOf("get")).toHaveLength(0);
+	});
+
+	it("marks db path lines in delete preview instead of dropping them", async () => {
+		queue(
+			VERSION_PROBE,
+			getEnvelope(
+				memory({
+					content: "line one\ndb: /Users/me/secret.db\nline three",
+				}),
+			),
+		);
+
+		const result = await memoryDeleteTool.execute(
+			"call-1",
+			{ id: ID },
+			undefined,
+		);
+
+		const preview = body(result);
+		expect(preview).not.toContain("secret.db");
+		expect(preview).toContain("[redacted db path line]");
+		expect(preview.indexOf("line three")).toBeGreaterThan(
+			preview.indexOf("[redacted db path line]"),
+		);
 	});
 
 	it("returns isError when the preview get fails (bad id)", async () => {

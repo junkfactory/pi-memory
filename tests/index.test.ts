@@ -340,7 +340,7 @@ describe("index", () => {
 				{
 					role: "user",
 					content:
-						"<session-facts>model=opencode-go/qwen3.8-flash think=high tz=America/Los_Angeles local=2026-12-09T21:43-08:00 utc=2026-12-10T05:43Z</session-facts>",
+						"<session-facts>think=high tz=America/Los_Angeles local=2026-12-09T21:43-08:00 utc=2026-12-10T05:43Z</session-facts>",
 					timestamp: expect.any(Number),
 				},
 			],
@@ -410,7 +410,8 @@ describe("index", () => {
 
 		const messages = (result as { messages: Array<{ content: string }> })
 			.messages;
-		expect(messages.at(-1)?.content).toContain("model=anthropic/claude-x");
+		expect(messages.at(-1)?.content).toContain("<session-facts>");
+		expect(messages.at(-1)?.content).not.toContain("model=");
 	});
 
 	it("re-injects facts once the mark is half an hour old", async () => {

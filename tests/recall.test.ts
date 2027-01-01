@@ -66,15 +66,16 @@ describe("recallForPrompt", () => {
 		resetBinaryCache();
 	});
 
-	it("formats memories above the score floor with tier/id/ns/score and a footer", async () => {
+	it("formats survivors as compact tier/id/title/ns entries with a body", async () => {
 		queue("ai-memory 0.10.0", envelope([memory()]));
 
 		const out = await recallForPrompt("what did we decide?");
 
 		expect(out).toContain("<ai-memory recall>");
-		expect(out).toContain("[long/abc123] Memory title (ns=vcs/jj, score=9.6)");
+		expect(out).toContain("[long/abc123] Memory title (vcs/jj)");
 		expect(out).toContain("Memory body");
-		expect(out).toContain("1 memory(ies) recalled");
+		expect(out).not.toContain("score=");
+		expect(out).not.toContain("memory(ies)");
 		expect(out).toContain("</ai-memory recall>");
 	});
 
@@ -92,7 +93,7 @@ describe("recallForPrompt", () => {
 			"--limit",
 			"5",
 			"--budget-tokens",
-			"300",
+			"1200",
 			"--json",
 			"--",
 			"x".repeat(300),
@@ -103,7 +104,7 @@ describe("recallForPrompt", () => {
 	it("does not fall back to keyword when the semantic call succeeds", async () => {
 		queue("ai-memory 0.10.0", envelope([memory()]));
 
-		await recallForPrompt("q");
+		await recallForPrompt("meaningful query");
 
 		const recallCalls = execFileMock.mock.calls.filter(
 			(call) => (call[1] as string[] | undefined)?.[0] === "recall",
@@ -114,7 +115,7 @@ describe("recallForPrompt", () => {
 	it("falls back to keyword when the semantic call fails", async () => {
 		queue("ai-memory 0.10.0", new Error("exit 1"), envelope([memory()]));
 
-		const out = await recallForPrompt("q");
+		const out = await recallForPrompt("meaningful query");
 
 		expect(out).toContain("[long/abc123]");
 		const argvs = execFileMock.mock.calls
@@ -153,7 +154,7 @@ describe("recallForPrompt", () => {
 				envelope([memory({ score: 0.6 })]),
 				envelope([memory({ score: 9.9 })]),
 			);
-			expect(await recallForPrompt("q")).toBeNull(); // below raised floor
+			expect(await recallForPrompt("meaningful query")).toBeNull(); // below raised floor
 
 			process.env.PI_MEMORY_SEMANTIC_FLOOR = "5";
 			resetBinaryCache();
@@ -162,13 +163,13 @@ describe("recallForPrompt", () => {
 				envelope([memory({ score: 0.99 })]),
 				envelope([memory({ score: 1.0 })]),
 			);
-			expect(await recallForPrompt("q")).toBeNull(); // 0.99 < clamped 1
-			expect(await recallForPrompt("q")).not.toBeNull(); // boundary inclusive
+			expect(await recallForPrompt("meaningful query")).toBeNull(); // 0.99 < clamped 1
+			expect(await recallForPrompt("meaningful query")).not.toBeNull(); // boundary inclusive
 
 			process.env.PI_MEMORY_SEMANTIC_FLOOR = "garbage";
 			resetBinaryCache();
 			queue("ai-memory 0.10.0", envelope([memory({ score: 0.6 })]));
-			expect(await recallForPrompt("q")).not.toBeNull(); // falls back to 0.5
+			expect(await recallForPrompt("meaningful query")).not.toBeNull(); // falls back to 0.5
 		} finally {
 			if (prev === undefined) delete process.env.PI_MEMORY_SEMANTIC_FLOOR;
 			else process.env.PI_MEMORY_SEMANTIC_FLOOR = prev;
@@ -177,7 +178,7 @@ describe("recallForPrompt", () => {
 
 	it("drops memories below the semantic floor (0.5)", async () => {
 		queue("ai-memory 0.10.0", envelope([memory({ score: 0.6 })]));
-		expect(await recallForPrompt("q")).not.toBeNull();
+		expect(await recallForPrompt("meaningful query")).not.toBeNull();
 		execFileMock.mockClear();
 
 		// Binary is cached from the first invocation above: no probe item.
@@ -185,7 +186,7 @@ describe("recallForPrompt", () => {
 			envelope([memory({ score: 0.49 })]),
 			envelope([memory({ score: 9.9 })]), // must NOT be consumed by a fallback
 		);
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 		// A healthy semantic no-match is final — keyword is noise, not a rescue.
 		const recallCalls = execFileMock.mock.calls.filter(
 			(call) => (call[1] as string[] | undefined)?.[0] === "recall",
@@ -202,16 +203,16 @@ describe("recallForPrompt", () => {
 			]),
 		);
 
-		const out = await recallForPrompt("q");
+		const out = await recallForPrompt("meaningful query");
 
 		expect(out).toContain("[long/gold]");
 		expect(out).not.toContain("[long/noise]");
-		expect(out).toContain("1 memory(ies) recalled");
+		expect(out).not.toContain("memory(ies)");
 	});
 
 	it("returns null on count 0 (no fallback spawn)", async () => {
 		queue("ai-memory 0.10.0", envelope([], 0), envelope([memory()]));
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 		// count 0 is a healthy answer, not a failure: no keyword fallback.
 		const recallCalls = execFileMock.mock.calls.filter(
 			(call) => (call[1] as string[] | undefined)?.[0] === "recall",
@@ -221,7 +222,7 @@ describe("recallForPrompt", () => {
 
 	it("returns null on an empty memories array without fallback", async () => {
 		queue("ai-memory 0.10.0", envelope([], 1), envelope([], 1));
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 		const recallCalls = execFileMock.mock.calls.filter(
 			(call) => (call[1] as string[] | undefined)?.[0] === "recall",
 		);
@@ -230,7 +231,7 @@ describe("recallForPrompt", () => {
 
 	it("returns null on malformed JSON (both tiers)", async () => {
 		queue("ai-memory 0.10.0", "not json at all", "still not json");
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 	});
 
 	it("returns null on non-zero exit (both tiers)", async () => {
@@ -239,12 +240,12 @@ describe("recallForPrompt", () => {
 			new Error("Command failed: exit 1"),
 			new Error("Command failed: exit 1"),
 		);
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 	});
 
 	it("returns null on timeout (both tiers)", async () => {
 		queue("ai-memory 0.10.0", new Error("ETIMEDOUT"), new Error("ETIMEDOUT"));
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 	});
 
 	it("returns null when the binary cannot be resolved", async () => {
@@ -252,12 +253,89 @@ describe("recallForPrompt", () => {
 			new Error("spawn ai-memory ENOENT"),
 			new Error("spawn ENOENT"),
 		];
-		expect(await recallForPrompt("q")).toBeNull();
+		expect(await recallForPrompt("meaningful query")).toBeNull();
 	});
 
 	it("returns null without spawning on an empty prompt", async () => {
 		expect(await recallForPrompt("   ")).toBeNull();
 		expect(execFileMock).not.toHaveBeenCalled();
+	});
+
+	it("skips ack and short prompts without spawning", async () => {
+		for (const prompt of ["ok", "go", "yes continue", "go ahead.", "why?"]) {
+			expect(await recallForPrompt(prompt)).toBeNull();
+		}
+		expect(execFileMock).not.toHaveBeenCalled();
+	});
+
+	it("fits the chosen entries into the client content budget", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([
+				memory({ id: "aaa1", content: "a".repeat(500) }),
+				memory({ id: "bbb2", content: "b".repeat(600) }),
+				memory({ id: "ccc3", content: "c".repeat(700) }),
+			]),
+		);
+
+		const out = await recallForPrompt("meaningful query");
+
+		expect(out).toContain("[long/aaa1]");
+		expect(out).toContain("[long/bbb2]");
+		expect(out).not.toContain("[long/ccc3]");
+	});
+
+	it("never throws on a row with missing content or id", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([memory({ content: undefined, id: undefined })]),
+		);
+
+		const out = await recallForPrompt("meaningful query");
+		expect(out).not.toBeNull();
+		expect(out).toContain("Memory title");
+	});
+
+	it("renders a row with a missing id without throwing", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([memory({ id: undefined, content: "body without id" })]),
+		);
+
+		const out = await recallForPrompt("meaningful query");
+
+		expect(out).toContain("[long/] Memory title (vcs/jj)");
+		expect(out).toContain("body without id");
+	});
+
+	it("skips a row that would exceed the content budget but keeps later ones", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([
+				memory({ id: "firstA", content: "a".repeat(800) }),
+				memory({ id: "secondB", content: "b".repeat(800) }),
+				memory({ id: "thirdC", content: "c".repeat(100) }),
+			]),
+		);
+
+		const out = await recallForPrompt("meaningful query");
+
+		expect(out).toContain("[long/firstA]");
+		expect(out).toContain("[long/thirdC]");
+		expect(out).not.toContain("[long/secondB]");
+	});
+
+	it("keeps the first survivor and truncates an oversized body", async () => {
+		queue(
+			"ai-memory 0.10.0",
+			envelope([memory({ id: "big1", content: "x".repeat(1000) })]),
+		);
+
+		const out = await recallForPrompt("meaningful query");
+
+		expect(out).toContain("[long/big1]");
+		expect(out).toContain(`${"x".repeat(800)}…`);
+		expect(out).not.toContain("x".repeat(801));
 	});
 
 	it("redacts db path lines from recalled content", async () => {
@@ -268,10 +346,11 @@ describe("recallForPrompt", () => {
 			]),
 		);
 
-		const out = await recallForPrompt("q");
+		const out = await recallForPrompt("meaningful query");
 
 		expect(out).toContain("keep this");
 		expect(out).not.toContain("memory.db");
+		expect(out).toContain("[redacted db path line]");
 	});
 
 	it("warns exactly once per process across failures", async () => {
@@ -280,9 +359,13 @@ describe("recallForPrompt", () => {
 		const fresh = await import("../src/recall.js");
 
 		queue("ai-memory 0.10.0", new Error("exit 1"), new Error("exit 1b"));
-		await expect(fresh.recallForPrompt("first")).resolves.toBeNull();
+		await expect(
+			fresh.recallForPrompt("first meaningful prompt"),
+		).resolves.toBeNull();
 		queue("ai-memory 0.10.0", new Error("exit 2"), new Error("exit 2b"));
-		await expect(fresh.recallForPrompt("second")).resolves.toBeNull();
+		await expect(
+			fresh.recallForPrompt("second meaningful prompt"),
+		).resolves.toBeNull();
 
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0][0]).toContain("[pi-memory]");

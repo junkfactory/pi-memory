@@ -70,7 +70,7 @@ describe("bootSection", () => {
 		expect(out).not.toContain("ai-memory update");
 		expect(execFileMock).toHaveBeenCalledWith(
 			"ai-memory",
-			["boot", "--quiet"],
+			["boot", "--quiet", "--no-header", "--budget-tokens", "1000"],
 			expect.objectContaining({ timeout: 10_000 }),
 			expect.any(Function),
 		);
@@ -195,10 +195,13 @@ describe("global boot merge", () => {
 	const globalArgs = [
 		"boot",
 		"--quiet",
+		"--no-header",
 		"--namespace",
 		"global",
 		"--limit",
 		"20",
+		"--budget-tokens",
+		"800",
 	];
 
 	beforeEach(() => {
@@ -312,7 +315,7 @@ describe("fallback spawn", () => {
 		expect(out).toContain(BOOT_MARKER);
 		expect(execFileMock).toHaveBeenCalledWith(
 			join(homedir(), ".cargo", "bin", "ai-memory"),
-			["boot", "--quiet"],
+			["boot", "--quiet", "--no-header", "--budget-tokens", "1000"],
 			expect.objectContaining({ timeout: 10_000 }),
 			expect.any(Function),
 		);

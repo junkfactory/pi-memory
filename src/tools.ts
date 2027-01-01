@@ -19,9 +19,13 @@
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveBinary, spawnOk } from "./bin.js";
-import { type RecallMemory, redactPaths } from "./boot.js";
+import { redactContentPaths, redactPaths } from "./boot.js";
 import { formatLedgerRows, runLedger } from "./ledger.js";
-import { queryMemories } from "./recall.js";
+import {
+	formatRecallEntries,
+	queryMemories,
+	selectRecallContentBudget,
+} from "./recall.js";
 import {
 	type RoutineState,
 	routineState,
@@ -34,8 +38,10 @@ import {
 const TOOL_TIMEOUT = 10_000;
 /** `search` default when the caller omits `limit` (CLI default is 20). */
 const DEFAULT_SEARCH_LIMIT = 10;
-/** `recall` fetches at most 5 rows (fixed CLI budget in recall.ts). */
+/** recall fetches at most 5 rows from the CLI; tool limit slices them. */
 const MAX_RECALL_ROWS = 5;
+/** Rows returned when the caller omits `limit`. */
+const DEFAULT_RECALL_LIMIT = 3;
 /** CLI default priority, restated here so the tool's default is explicit. */
 const DEFAULT_PRIORITY = 5;
 /** Dedupe probe breadth: enough candidates to catch a re-worded duplicate. */
@@ -82,6 +88,7 @@ interface RawMemory {
 	tier?: unknown;
 	priority?: unknown;
 	version?: unknown;
+	tags?: unknown;
 }
 
 /**
@@ -103,10 +110,6 @@ function parseEnvelopeRows(stdout: string): RawMemory[] | null {
 /** Lenient read: an unusable envelope reads as no rows. */
 function parseMemories(stdout: string): RawMemory[] {
 	return parseEnvelopeRows(stdout) ?? [];
-}
-
-function recallRow(m: RecallMemory): string {
-	return `[${m.tier}/${m.id.slice(0, 7)}] ${m.title} (ns=${m.namespace}, score=${m.score})`;
 }
 
 /**
@@ -168,7 +171,7 @@ export const memoryRecallTool = {
 	name: "memory_recall",
 	label: "Recall memories",
 	description:
-		"Recall learned ai-memory lessons relevant to a query. Uses semantic search first and falls back to keyword on failure. Use at session/task start, before non-trivial decisions, or when the user references past preferences. Query = short natural-language summary with key nouns; reword once on a miss. Boot facts are a sample only.",
+		"Recall learned ai-memory lessons with their content bodies for a query. Semantic search first, keyword fallback on failure. Use at session/task start, before non-trivial decisions, or for past preferences. Query = short natural-language summary with key nouns; reword once on a miss. Boot facts are a sample only.",
 	parameters: Type.Object({
 		query: Type.String({
 			description:
@@ -176,7 +179,8 @@ export const memoryRecallTool = {
 		}),
 		limit: Type.Optional(
 			Type.Number({
-				description: "Maximum rows to return (1-5). Defaults to 5.",
+				description:
+					"Maximum rows to return (1-5). Defaults to 3. The 1,200-char body budget may return fewer rows.",
 			}),
 		),
 	}),
@@ -190,7 +194,12 @@ export const memoryRecallTool = {
 		const bin = await resolveBinary();
 		if (bin === null) return errorResult(BINARY_MISSING);
 		try {
-			const limit = clampInt(params.limit, MAX_RECALL_ROWS, 1, MAX_RECALL_ROWS);
+			const limit = clampInt(
+				params.limit,
+				DEFAULT_RECALL_LIMIT,
+				1,
+				MAX_RECALL_ROWS,
+			);
 			const memories = (await queryMemories(bin, query, signal)).slice(
 				0,
 				limit,
@@ -198,9 +207,10 @@ export const memoryRecallTool = {
 			// queryMemories rejects when both tiers fail, so an empty list here
 			// is a genuine no-match — never a masked CLI failure.
 			if (memories.length === 0) return textResult("No memories matched.");
-			const rows = memories.map(recallRow).join("\n");
 			return textResult(
-				`${redactPaths(rows)}\n\n${memories.length} memory(ies) recalled`,
+				redactContentPaths(
+					formatRecallEntries(selectRecallContentBudget(memories)),
+				),
 			);
 		} catch (err) {
 			return errorResult(`recall failed: ${errorMessage(err)}`);
@@ -274,9 +284,12 @@ export const memoryGetTool = {
 	name: "memory_get",
 	label: "Get memory",
 	description:
-		"Fetch one stored ai-memory memory by id and return its full JSON (title, content, namespace, tier, priority, integer version, timestamps). Use before updating or deleting, or after recall/search names the id.",
+		"Fetch one memory by id or short prefix and return compact JSON (id, title, content, namespace; tier, priority, version when present; tags when non-empty). Use after memory_search returns titles or before updating/deleting.",
 	parameters: Type.Object({
-		id: Type.String({ description: "Memory id (UUID) from recall/search." }),
+		id: Type.String({
+			description:
+				"Memory id or short prefix (pass the 7-char id from recall/search directly; do not invent a full UUID).",
+		}),
 	}),
 	async execute(
 		_toolCallId: string,
@@ -288,15 +301,27 @@ export const memoryGetTool = {
 		const bin = await resolveBinary();
 		if (bin === null) return errorResult(BINARY_MISSING);
 		try {
-			const stdout = await spawnOk(
-				bin,
-				["get", "--json", id],
-				TOOL_TIMEOUT,
-				signal,
+			const memory = await fetchMemory(bin, id, signal);
+			const version = versionOf(memory);
+			const rawTags = Array.isArray(memory.tags) ? memory.tags : [];
+			const tags = rawTags.filter(
+				(tag): tag is string => typeof tag === "string" && tag.trim() !== "",
 			);
-			const text = stdout.trim();
-			if (!text) return errorResult(`memory ${id} returned no content`);
-			return textResult(redactPaths(text));
+			const record = {
+				id: idOf(memory),
+				title: str(memory.title),
+				content: redactContentPaths(str(memory.content)),
+				namespace: str(memory.namespace),
+				...(typeof memory.tier === "string" && memory.tier !== ""
+					? { tier: memory.tier }
+					: {}),
+				...(typeof memory.priority === "number"
+					? { priority: memory.priority }
+					: {}),
+				...(version !== null ? { version } : {}),
+				...(tags.length > 0 ? { tags } : {}),
+			};
+			return textResult(JSON.stringify(record));
 		} catch (err) {
 			return errorResult(`get ${id} failed: ${errorMessage(err)}`);
 		}
@@ -448,7 +473,8 @@ export const memoryUpdateTool = {
 		"Update an existing ai-memory memory by id. Fetches the row first and passes its integer version as `--expected-version`, so a stale read fails with a version conflict instead of silently overwriting someone else's edit. Use to merge duplicates and fix stale entries — never store a corrected copy alongside the old one.",
 	parameters: Type.Object({
 		id: Type.String({
-			description: "Memory id (UUID) from recall/search/get.",
+			description:
+				"Memory id or short prefix (7-char id from recall/get works directly).",
 		}),
 		title: Type.Optional(Type.String({ description: "New title." })),
 		content: Type.Optional(Type.String({ description: "New content." })),
@@ -512,7 +538,7 @@ export const memoryUpdateTool = {
 						: []),
 					"--expected-version",
 					String(version),
-					id,
+					idOf(current),
 				],
 				TOOL_TIMEOUT,
 				signal,
@@ -700,9 +726,12 @@ export const memoryDeleteTool = {
 	name: "memory_delete",
 	label: "Delete memory",
 	description:
-		"Delete an ai-memory memory by id, two-phase. Without `confirm` it returns the row's title and content preview and deletes nothing; call the user first, then re-call with `confirm: true`. Each call is a fresh two-phase decision — no gate state is carried. Use for duplicates and wrong lessons; `forget`/`gc` stay CLI-manual.",
+		"Delete an ai-memory memory by id or 7-char prefix, two-phase. Without confirm it returns the row's title and content preview and deletes nothing; call the user first, then re-call with confirm: true. On ai-memory 1.0+ deletion archives the row (recoverable via ai-memory archive restore <id>); each call is a fresh two-phase decision — no gate state is carried. Use for duplicates and wrong lessons; forget/gc stay CLI-manual.",
 	parameters: Type.Object({
-		id: Type.String({ description: "Memory id (UUID) to delete." }),
+		id: Type.String({
+			description:
+				"Memory id or short prefix (7-char id from recall/get works directly) to delete.",
+		}),
 		confirm: Type.Optional(
 			Type.Boolean({
 				description:
@@ -733,7 +762,7 @@ export const memoryDeleteTool = {
 			const preview =
 				body.length > PREVIEW_CHARS ? `${body.slice(0, PREVIEW_CHARS)}…` : body;
 			return errorResult(
-				redactPaths(
+				redactContentPaths(
 					`Delete preview for ${id} — nothing was deleted:\n[${str(current.tier, "long")}/${id.slice(0, 7)}] ${str(current.title)} (ns=${str(current.namespace)}, p=${typeof current.priority === "number" ? current.priority : 0})\n\ncontent:\n${preview}\n\nShow this to the user and re-call memory_delete with confirm: true only after they approve.`,
 				),
 			);
@@ -746,13 +775,23 @@ export const memoryDeleteTool = {
 				TOOL_TIMEOUT,
 				signal,
 			);
-			const parsed = JSON.parse(stdout) as { deleted?: unknown; id?: unknown };
+			const parsed = JSON.parse(stdout) as {
+				deleted?: unknown;
+				id?: unknown;
+				archived?: unknown;
+			};
 			if (parsed?.deleted !== true) {
 				return errorResult(
 					`delete ${id} returned unexpected output: ${stdout.trim()}`,
 				);
 			}
-			return textResult(`deleted ${str(parsed.id, id)}`);
+			const outId = str(parsed.id, id);
+			if (parsed.archived === true) {
+				return textResult(
+					`deleted ${outId} (archived — restore with ai-memory archive restore ${outId})`,
+				);
+			}
+			return textResult(`deleted ${outId}`);
 		} catch (err) {
 			return errorResult(`delete ${id} failed: ${errorMessage(err)}`);
 		}

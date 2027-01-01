@@ -1,10 +1,5 @@
 import { FALLBACK_BIN, spawnOk } from "./bin.js";
-import {
-	routineState,
-	STAMP_NAMESPACE,
-	STAMP_TAGS,
-	STAMP_TITLE,
-} from "./routine.js";
+import { routineState, STAMP_TITLE } from "./routine.js";
 
 export const BOOT_MARKER = "# ai-memory boot";
 
@@ -33,18 +28,48 @@ export function redactPaths(text: string): string {
 		.join("\n");
 }
 
+/** Redact db: path lines inside memory bodies, keeping line position visible. */
+export function redactContentPaths(text: string): string {
+	return text
+		.split("\n")
+		.map((line) => (DB_LINE.test(line) ? "[redacted db path line]" : line))
+		.join("\n");
+}
+
 /**
  * Memory usage guidance injected alongside boot facts. By contract, this
  * package owns the agent-facing discipline for ai-memory — AGENTS.md does
- * not duplicate it.
+ * not duplicate it. Tier definitions live in the `memory_store` schema and
+ * per-tool gates in the tool descriptions, so they are not repeated here.
  */
 const OPS = `# Memory usage
-- Recall via \`memory_recall\` tool (not Bash) at session/task start, before non-trivial decisions, past-decision references, or user setup/preference questions. Query = short natural-language summary with key nouns; reword once on a miss. Boot facts are a sample only — recall before concluding nothing is stored.
-- When you make a mistake, get corrected, or discover what doesn't work, STORE the lesson via \`memory_store\` tool before finishing the reply — what to do (or not do) next time, so you never repeat the mistake. Not project trivia. Atomic, deduped (fix stale entries via \`memory_update\` tool, never pile up). Namespace: global / snake_case cwd / task. Dedupe via \`memory_store\` confirm gate; deletions via \`memory_delete\` — preview first, confirm:true only after the user approves.
-- Tier: short = task throwaway, mid = expiring project memory, long = never-repeat lessons — \`memory_store\` requires an explicit tier; pick by lifetime, never by habit; if unsure, ask the user — never guess.
-- MUST NOT read/edit ai-memory config or db directly. Destructive ops (delete/forget/gc): confirm with the user first.
-- Session facts arrive in a \`<session-facts>\` line when they change: thinking level, zone, local and UTC time; the active model is the one named in the \`<model>\` system-prompt section. Read those; never dump the environment or print \`PI_*\` variables to obtain them.
-- Self-improvement routine stamping: when the routine completes, call the \`memory_stamp\` tool — it reads the stamp row by title in namespace \`${STAMP_NAMESPACE}\`, stores the first row on first use, updates it in place, and re-asserts the \`${STAMP_TAGS}\` tag. Never stamp with Bash \`ai-memory\` commands; one row, updated in place — never store a second stamp row.`;
+- Recall with \`memory_recall\` at session/task start, before non-trivial decisions, or for past preferences/decisions. Short key-noun query; reword once on a miss. Boot rows are a sample only — recall before concluding nothing is stored.
+- On a mistake, correction, or non-working approach, store the lesson via \`memory_store\` before finishing the reply (what to do next time, atomic, not project trivia). Merge stale entries with \`memory_update\`; \`memory_delete\` previews first and needs user approval. Namespace: global / snake_case cwd / task.
+- Never read or edit ai-memory config or DB files directly. Destructive ops (delete/forget/gc): confirm with the user first.
+- <session-facts> gives think level, zone, and local/UTC time when changed; the active model is in the <model> prompt section. Never dump env or print PI_* variables.
+- After the self-improvement routine completes, call \`memory_stamp\` once — never stamp via Bash.`;
+
+/** Boot argv for the cwd-inferred namespace: headerless rows only, token budget bounds prompt growth. */
+const CWD_BOOT_ARGS = [
+	"boot",
+	"--quiet",
+	"--no-header",
+	"--budget-tokens",
+	"1000",
+];
+
+/** Boot argv for the `global` namespace: smaller budget, same row limit. */
+const GLOBAL_BOOT_ARGS = [
+	"boot",
+	"--quiet",
+	"--no-header",
+	"--namespace",
+	"global",
+	"--limit",
+	"20",
+	"--budget-tokens",
+	"800",
+];
 
 let warnedSpawn = false;
 
@@ -66,11 +91,7 @@ function rowId(line: string): string | null {
 async function mergeGlobalRows(body: string, bin: string): Promise<string> {
 	let globalOut: string;
 	try {
-		globalOut = await spawnOk(
-			bin,
-			["boot", "--quiet", "--namespace", "global", "--limit", "20"],
-			10_000,
-		);
+		globalOut = await spawnOk(bin, GLOBAL_BOOT_ARGS, 10_000);
 	} catch {
 		return body;
 	}
@@ -144,9 +165,10 @@ async function withRoutineDue(
 }
 
 /**
- * Run `ai-memory boot --quiet` and return the formatted system-prompt
- * section, or null when there is nothing to inject (missing binary,
- * non-zero exit, and no usable cwd or global rows). Never throws.
+ * Run `ai-memory boot --quiet` (capped by `--budget-tokens`) and return the
+ * formatted system-prompt section, or null when there is nothing to inject
+ * (missing binary, non-zero exit, and no usable cwd or global rows). Never
+ * throws.
  */
 export async function bootSection(
 	routineOpts: RoutineStateOpts = {},
@@ -154,11 +176,11 @@ export async function bootSection(
 	let stdout: string;
 	let bin = "ai-memory";
 	try {
-		stdout = await spawnOk(bin, ["boot", "--quiet"], 10_000);
+		stdout = await spawnOk(bin, CWD_BOOT_ARGS, 10_000);
 	} catch (err) {
 		try {
 			bin = FALLBACK_BIN;
-			stdout = await spawnOk(bin, ["boot", "--quiet"], 10_000);
+			stdout = await spawnOk(bin, CWD_BOOT_ARGS, 10_000);
 		} catch {
 			if (!warnedSpawn) {
 				warnedSpawn = true;
